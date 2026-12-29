@@ -155,7 +155,7 @@ impl Presenter {
         Self {
             config,
             candidate_index: 0,
-            established: crate::cells::enabled(),
+            established: crate::cells::active(),
             seq: 0,
             temp_dir: temp_dir_for(pid),
             // POSIX shm names start with `/`; macOS caps them at 31 bytes.

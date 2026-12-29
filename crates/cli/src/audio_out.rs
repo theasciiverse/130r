@@ -1,20 +1,27 @@
-//! Audio output: a dedicated thread owns the cpal output stream and reads only
-//! the latest `SessionSnapshot` through shared state. The simulation and
+//! Audio output: a dedicated thread owns the output stream (cpal, or ALSA on
+//! Linux) and reads only the latest `SessionSnapshot` through shared state. The simulation and
 //! terminal loops publish snapshots and never wait on the audio device; when
 //! no device or stream is available the session simply stays silent.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc::TryRecvError;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use audio::{SoundSettings, SoundState, Synth, WeatherSound};
+#[cfg(not(target_os = "linux"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(not(target_os = "linux"))]
 use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
 use engine::WeatherPreset;
 use engine::profile::Settings;
 use engine::session::SessionSnapshot;
+
+#[cfg(target_os = "linux")]
+use crate::alsa_out::{self, Output};
 
 /// Output buffer requested from the device, frames (spec: about 512-1024).
 const REQUESTED_FRAMES: u32 = 512;
@@ -29,7 +36,7 @@ static STREAM_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Reads an environment flag: set and not empty or `"0"`.
 fn env_flag(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
+    engine::profile::env_setting(name).is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 /// True when `130R_NO_AUDIO` disables audio (PTY and CI tests set it).
@@ -51,7 +58,26 @@ pub fn audio_available() -> bool {
     if disabled_by_env() || STREAM_FAILED.load(Ordering::Relaxed) {
         return false;
     }
+    has_device()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn has_device() -> bool {
     cpal::default_host().default_output_device().is_some()
+}
+
+/// Opening the device is the only sure test on Linux; Settings asks for every
+/// frame it draws, so the answer is kept.
+#[cfg(target_os = "linux")]
+fn has_device() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| match Output::open() {
+        Ok(_) => true,
+        Err(err) => {
+            crate::debug_log::log(&format!("audio: {err}"));
+            false
+        }
+    })
 }
 
 /// Shared slot holding the latest snapshot, written by the session loop and
@@ -137,7 +163,52 @@ impl Drop for AudioSession {
     }
 }
 
+/// Renders the sound for ALSA on the audio thread until the session asks it to
+/// stop.
+#[cfg(target_os = "linux")]
+fn run_device(shared: &Arc<Mutex<Shared>>, stop: &Receiver<()>, mix: SoundSettings) {
+    /// Frames rendered at a time, about 5 ms, and the wait for a full buffer.
+    const FRAMES: usize = 256;
+    const FULL_WAIT: Duration = Duration::from_millis(4);
+    let mut output = match Output::open() {
+        Ok(output) => output,
+        Err(err) => {
+            fail(&err);
+            return;
+        }
+    };
+    crate::debug_log::log("audio: playing through ALSA at 48000 Hz");
+    let mut synth = Synth::new(alsa_out::SAMPLE_RATE);
+    let mut mono = [0.0f32; FRAMES];
+    let mut samples = [0i16; FRAMES * alsa_out::CHANNELS];
+    let mut sent = FRAMES;
+    let mut last: Option<SoundState> = None;
+    while stop.try_recv() == Err(TryRecvError::Empty) {
+        if sent == FRAMES {
+            if let Ok(guard) = shared.try_lock()
+                && let Some(snapshot) = guard.snapshot
+            {
+                last = Some(sound_state(&snapshot));
+            }
+            synth.render(last.as_ref(), mix, &mut mono);
+            for (frame, &sample) in samples.chunks_mut(alsa_out::CHANNELS).zip(&mono) {
+                frame.fill((sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16);
+            }
+            sent = 0;
+        }
+        match output.write(&samples[sent * alsa_out::CHANNELS..]) {
+            Ok(0) => thread::sleep(FULL_WAIT),
+            Ok(frames) => sent += frames,
+            Err(err) => {
+                fail(&err);
+                return;
+            }
+        }
+    }
+}
+
 /// Owns the cpal stream on the audio thread until the session asks it to stop.
+#[cfg(not(target_os = "linux"))]
 fn run_device(shared: &Arc<Mutex<Shared>>, stop: &Receiver<()>, mix: SoundSettings) {
     let host = cpal::default_host();
     let Some(device) = host.default_output_device() else {
@@ -190,6 +261,7 @@ fn fail(message: &str) {
 
 /// Fixed 512-frame buffer when the device allows it, clamped to its supported
 /// range; the platform default when the range is unknown.
+#[cfg(not(target_os = "linux"))]
 fn choose_buffer_size(supported: &SupportedBufferSize) -> BufferSize {
     match *supported {
         SupportedBufferSize::Range { min, max } => {
@@ -201,6 +273,7 @@ fn choose_buffer_size(supported: &SupportedBufferSize) -> BufferSize {
 
 /// Builds the output stream for sample type `T`; the callback renders the
 /// synth from the latest published snapshot without blocking.
+#[cfg(not(target_os = "linux"))]
 fn build_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,

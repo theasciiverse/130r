@@ -120,23 +120,23 @@ fn build_report(
     // 3D view support.
     let support = match capability.graphics_probe {
         Some(true) => {
-            "yes — the terminal answered OK to the Kitty graphics query (animation capable)"
+            "yes, the terminal answered OK to the Kitty graphics query (animation capable)"
                 .to_string()
         }
-        Some(false) => "no — the Kitty graphics query got no OK reply".to_string(),
+        Some(false) => "no, the Kitty graphics query got no OK reply".to_string(),
         None if env.needs_newer_ghostty => format!(
-            "no — {} is older than Ghostty 1.4.0, the first release with Kitty graphics animation",
+            "no, {} is older than Ghostty 1.4.0, the first release with Kitty graphics animation",
             env.terminal_name
                 .split(" inside ")
                 .next()
                 .unwrap_or("this Ghostty")
         ),
         None if !can_probe => {
-            "no — not run, because 130R is not attached to a terminal (piped input/output)"
+            "no, not run, because 130R is not attached to a terminal (piped input/output)"
                 .to_string()
         }
         None => {
-            "no — this terminal family is not known to support Kitty graphics animation".to_string()
+            "no, this terminal family is not known to support Kitty graphics animation".to_string()
         }
     };
     lines.push(format!("3D view support: {support}"));
@@ -145,17 +145,17 @@ fn build_report(
     lines.push(format!(
         "Truecolour: {}",
         if env.truecolour {
-            "yes — 24-bit colour"
+            "yes, 24-bit colour"
         } else {
-            "no — Textmode falls back to 256 colours"
+            "no, Textmode falls back to 256 colours"
         }
     ));
 
     // Key-release support.
     let key_text = match key_release {
-        Some(true) => "Kitty keyboard protocol — the terminal answered the flags query; key presses and releases are reported".to_string(),
-        Some(false) => "auto-repeat fallback — no Kitty keyboard flags reply; held keys are inferred from key repeat with a short timeout".to_string(),
-        None => "unknown — no terminal to query; the game would use the auto-repeat fallback".to_string(),
+        Some(true) => "Kitty keyboard protocol: the terminal answered the flags query; key presses and releases are reported".to_string(),
+        Some(false) => "auto-repeat fallback: no Kitty keyboard flags reply; held keys are inferred from key repeat with a short timeout".to_string(),
+        None => "unknown: no terminal to query; the game would use the auto-repeat fallback".to_string(),
     };
     lines.push(format!("Key-release support: {key_text}"));
     if key_release != Some(true) {
@@ -173,14 +173,15 @@ fn build_report(
                 "shared memory, temp-file fallback"
             };
             if display_override == DisplayOverride::Textmode {
-                format!("{} — forced in Settings", path.label())
+                format!("{}: forced in Settings", path.label())
             } else {
-                format!("{} — {medium}, starting at {}", path.label(), tier.label())
+                format!("{}: {medium}, starting at {}", path.label(), tier.label())
             }
         }
+        DisplayPath::Blocks => path.label().to_string(),
         DisplayPath::Textmode { .. } => {
             if display_override == DisplayOverride::Textmode && capability.has_3d_view() {
-                format!("{} — forced in Settings", path.label())
+                format!("{}: forced in Settings", path.label())
             } else {
                 path.label().to_string()
             }
@@ -190,7 +191,7 @@ fn build_report(
 
     // Install or upgrade guidance.
     lines.push(String::new());
-    lines.push("How to get the 3D view:".to_string());
+    lines.push("How to get the 3D view as pictures:".to_string());
     for line in guidance(env, capability, display_override) {
         lines.push(format!("  {line}"));
     }
@@ -223,7 +224,7 @@ pub fn guidance(
     match env.family {
         TerminalFamily::Ghostty if env.needs_newer_ghostty => {
             out.push(
-                "Your Ghostty is older than 1.4.0. Upgrade it with: brew upgrade --cask ghostty"
+                "Your Ghostty is older than 1.4.0. Upgrade it the way you installed it."
                     .to_string(),
             );
             out.push(
@@ -239,17 +240,17 @@ pub fn guidance(
                 "This looks like Ghostty or kitty, but the Kitty graphics probe got no OK reply."
                     .to_string(),
             );
-            out.push("Use Ghostty 1.4.0+ (brew upgrade --cask ghostty) or kitty 0.51+ (brew upgrade --cask kitty), and run 130R directly in it, not through a multiplexer that blocks images.".to_string());
+            out.push("Use Ghostty 1.4.0+ (https://ghostty.org/download) or kitty 0.51+ (https://sw.kovidgoyal.net/kitty/binary/), and run 130R directly in it, not through a multiplexer that blocks images.".to_string());
             out.push("Then run `130r doctor` again.".to_string());
         }
         TerminalFamily::Other => {
-            out.push("Install Ghostty 1.4.0 or newer: brew install --cask ghostty".to_string());
-            out.push("Or install kitty: brew install --cask kitty".to_string());
-            out.push("Start 130R inside that terminal on the same machine; Textmode keeps working here in the meantime.".to_string());
+            out.push("Install Ghostty 1.4.0 or newer: https://ghostty.org/download".to_string());
+            out.push("Or install kitty: https://sw.kovidgoyal.net/kitty/binary/".to_string());
+            out.push("Start 130R inside that terminal on the same machine. This terminal shows the 3D view in block characters or Textmode.".to_string());
         }
     }
     if env.needs_newer_ghostty && env.family != TerminalFamily::Ghostty {
-        out.push("Upgrade Ghostty to 1.4.0 or newer (brew upgrade --cask ghostty).".to_string());
+        out.push("Upgrade Ghostty to 1.4.0 or newer (https://ghostty.org/download).".to_string());
     }
     out
 }
@@ -271,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn old_ghostty_gets_an_upgrade_command() {
+    fn old_ghostty_gets_the_download_address() {
         let env = classify_env(&hints(&[
             ("TERM_PROGRAM", "ghostty"),
             ("TERM_PROGRAM_VERSION", "1.3.1"),
@@ -285,13 +286,13 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("brew upgrade --cask ghostty"))
+                .any(|line| line.contains("https://ghostty.org/download"))
         );
         assert_eq!(lines.len(), 3);
     }
 
     #[test]
-    fn other_terminals_get_install_commands_for_both_terminals() {
+    fn other_terminals_get_the_addresses_of_both_terminals() {
         let env = classify_env(&hints(&[("TERM_PROGRAM", "Apple_Terminal")]));
         let cap = Capability {
             env: env.clone(),
@@ -302,12 +303,12 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("brew install --cask ghostty"))
+                .any(|line| line.contains("https://ghostty.org/download"))
         );
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("brew install --cask kitty"))
+                .any(|line| line.contains("https://sw.kovidgoyal.net/kitty/binary/"))
         );
     }
 

@@ -24,15 +24,18 @@ use net::{
     LobbyConfig, PlayerChoice,
 };
 
+#[cfg(target_os = "linux")]
+mod alsa_out;
 mod audio_demo;
 mod audio_out;
-mod caps;
 mod bot;
+mod caps;
 mod cells;
 mod debug_log;
 mod doctor;
 mod drive;
 mod gallery;
+mod hud_fit;
 mod keyboard;
 mod kitty;
 mod multiplayer;
@@ -81,6 +84,19 @@ Drive options:
 Options:
   -h, --help      Print this help
   -V, --version   Print the version
+
+Settings from the environment (R130_... works too, where a shell refuses names
+that start with a digit):
+  130R_CELLS=1|0                Draw the 3D view in block characters always or never
+  130R_CELLS_FPS=10..60         Pictures per second in block characters (default 30)
+  130R_NO_AUDIO=1               Play no sound
+  130R_SKIP_SPLASH=1            Go straight to the menu
+  130R_CONFIG_DIR=<dir>         Keep the Player profile in this folder
+  130R_MP_RELAY_URL=<url>       Relay server for online races
+  LOG_LEVEL=debug               Write a session log to 2>file
+
+The circuits are made from OpenStreetMap data, (c) OpenStreetMap contributors,
+under the Open Database License 1.0: https://www.openstreetmap.org/copyright
 ";
 
 const MAIN_ITEMS: &[&str] = &[
@@ -593,8 +609,7 @@ impl CareerChoices {
 /// Career seed: `130R_RACE_SEED` when set (used by tests), otherwise the
 /// default seed 130.
 fn career_seed() -> u64 {
-    std::env::var("130R_RACE_SEED")
-        .ok()
+    engine::profile::env_text("130R_RACE_SEED")
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(race_ui::DEFAULT_RACE_SEED)
 }
@@ -648,7 +663,7 @@ fn run_game() -> ExitCode {
     // skips the menu and the Player profile and starts the Monza Time Trial
     // directly (set 130R_CIRCUIT=monaco for Monaco). Pair it with
     // 130R_BENCH_FRAMES and 130R_FRAME_STATS.
-    if std::env::var_os("130R_AUTOSTART").is_some() {
+    if engine::profile::env_setting("130R_AUTOSTART").is_some() {
         let _guard = match TerminalGuard::enter() {
             Ok(guard) => guard,
             Err(err) => {
@@ -657,17 +672,19 @@ fn run_game() -> ExitCode {
             }
         };
         let settings = engine::profile::Settings::default();
-        let track_id = std::env::var("130R_CIRCUIT")
-            .ok()
+        let track_id = engine::profile::env_text("130R_CIRCUIT")
             .and_then(|value| TrackId::for_circuit(&value.to_ascii_lowercase()))
             .unwrap_or(TrackId::Monza);
-        let weather = std::env::var("130R_WEATHER")
-            .ok()
+        let weather = engine::profile::env_text("130R_WEATHER")
             .and_then(|value| value.parse::<WeatherPreset>().ok())
             .unwrap_or(WeatherPreset::Dry);
         return match session_ui::run(
             track_id,
-            if bot::enabled() { Preset::Beginner } else { Preset::Advanced },
+            if bot::enabled() {
+                Preset::Beginner
+            } else {
+                Preset::Advanced
+            },
             weather,
             Compound::Medium,
             0,
@@ -686,7 +703,7 @@ fn run_game() -> ExitCode {
     // skips the menu and the Player profile and starts the Monza Quick Race
     // with the default config. Pair it with 130R_BENCH_FRAMES and
     // 130R_FRAME_STATS.
-    if std::env::var_os("130R_AUTOSTART_RACE").is_some() {
+    if engine::profile::env_setting("130R_AUTOSTART_RACE").is_some() {
         let _guard = match TerminalGuard::enter() {
             Ok(guard) => guard,
             Err(err) => {
@@ -709,6 +726,9 @@ fn run_game() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    if let Err(err) = engine::profile::adopt_old_profile() {
+        debug_log::log(&format!("the old Player profile was not copied: {err}"));
     }
     let dir = default_config_dir();
     let loaded = match Profile::load_from_dir(&dir) {
@@ -813,6 +833,36 @@ enum Screen {
     ClientLobby,
 }
 
+impl Screen {
+    /// Name for the session log.
+    fn name(&self) -> &'static str {
+        match self {
+            Screen::FirstRun { .. } => "first run",
+            Screen::MainMenu { .. } => "main menu",
+            Screen::CircuitPicker { .. } => "circuit",
+            Screen::SchemePicker { .. } => "scheme",
+            Screen::Records => "records",
+            Screen::WeatherPicker { .. } => "weather",
+            Screen::CompoundPicker { .. } => "compound",
+            Screen::QuickRaceSetup { .. } => "quick race setup",
+            Screen::GrandPrixSetup { .. } => "grand prix setup",
+            Screen::CareerSetup { .. } => "career setup",
+            Screen::CareerRoundIntro => "career round",
+            Screen::CareerHub { .. } => "career hub",
+            Screen::CareerSeasonEnd { .. } => "career season end",
+            Screen::CareerConfirmNew => "career confirm new",
+            Screen::Settings { .. } => "settings",
+            Screen::Rename { .. } => "rename",
+            Screen::KeyBindings { .. } => "key bindings",
+            Screen::Multiplayer { .. } => "multiplayer",
+            Screen::HostSetup { .. } => "host setup",
+            Screen::HostLobby => "host lobby",
+            Screen::JoinRace { .. } => "join race",
+            Screen::ClientLobby => "client lobby",
+        }
+    }
+}
+
 /// Host lobby session owned while the host lobby screen is open.
 struct HostLobbyState {
     session: HostSession,
@@ -913,7 +963,7 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
     // Test seam: lets the PTY test check that a panic restores the terminal.
     // Compiled out of release builds.
     #[cfg(debug_assertions)]
-    if std::env::var_os("130R_PANIC_AFTER_TITLE").is_some() {
+    if engine::profile::env_setting("130R_PANIC_AFTER_TITLE").is_some() {
         panic!("deliberate test panic inside the terminal UI");
     }
 
@@ -926,7 +976,10 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if event::poll(remaining).map_err(|err| format!("terminal error: {err}"))? {
-                    Some(event::read().map_err(|err| format!("terminal error: {err}"))?)
+                    Some(
+                        crate::debug_log::read_event()
+                            .map_err(|err| format!("terminal error: {err}"))?,
+                    )
                 } else {
                     None
                 }
@@ -934,19 +987,28 @@ fn game_ui(dir: PathBuf, loaded: Option<Profile>) -> Result<(), String> {
             None if idle => {
                 let timeout = Duration::from_millis(MP_IDLE_TICK_MS);
                 if event::poll(timeout).map_err(|err| format!("terminal error: {err}"))? {
-                    Some(event::read().map_err(|err| format!("terminal error: {err}"))?)
+                    Some(
+                        crate::debug_log::read_event()
+                            .map_err(|err| format!("terminal error: {err}"))?,
+                    )
                 } else {
                     None
                 }
             }
-            None => Some(event::read().map_err(|err| format!("terminal error: {err}"))?),
+            None => Some(
+                crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))?,
+            ),
         };
 
         let mut redraw = false;
         if let Some(event) = event {
             match event {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    let before = std::mem::discriminant(&app.screen);
                     let flow = app.handle_key(key)?;
+                    if before != std::mem::discriminant(&app.screen) {
+                        debug_log::log(&format!("screen {}", app.screen.name()));
+                    }
                     if flow == Flow::Quit {
                         hero.stop();
                         return Ok(());
@@ -1056,7 +1118,7 @@ fn run_splash(colour: ColourMode) -> Result<(), String> {
             if !ready {
                 break;
             }
-            match event::read().map_err(|err| format!("terminal error: {err}"))? {
+            match crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))? {
                 Event::Key(_) => return Ok(()),
                 Event::Resize(_, _) => {
                     // Redraw immediately at the new size and hold the timing.
@@ -1314,8 +1376,7 @@ fn draw_client_options(
 /// Race seed for a host lobby, overridable by `130R_RACE_SEED` like Quick
 /// Race.
 fn mp_race_seed() -> u64 {
-    std::env::var("130R_RACE_SEED")
-        .ok()
+    engine::profile::env_text("130R_RACE_SEED")
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(race_ui::DEFAULT_RACE_SEED)
 }
@@ -2297,8 +2358,7 @@ impl App {
     /// Starts the chosen Quick Race and returns to the main menu when it
     /// ends (or quits the app on Ctrl-C).
     fn start_race(&mut self, choices: QuickRaceChoices) -> Result<Flow, String> {
-        let seed = std::env::var("130R_RACE_SEED")
-            .ok()
+        let seed = engine::profile::env_text("130R_RACE_SEED")
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(race_ui::DEFAULT_RACE_SEED);
         let settings = self.profile().settings.clone();
@@ -2326,8 +2386,7 @@ impl App {
     /// Qualifying grid) and returns to the main menu when it ends (or quits
     /// the app on Ctrl-C).
     fn start_grand_prix(&mut self, choices: QuickRaceChoices) -> Result<Flow, String> {
-        let seed = std::env::var("130R_RACE_SEED")
-            .ok()
+        let seed = engine::profile::env_text("130R_RACE_SEED")
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(race_ui::DEFAULT_RACE_SEED);
         let settings = self.profile().settings.clone();
@@ -2546,7 +2605,7 @@ impl App {
         #[cfg(debug_assertions)]
         let config = {
             let mut config = config;
-            if std::env::var_os("130R_MP_FAST_START").is_some() {
+            if engine::profile::env_setting("130R_MP_FAST_START").is_some() {
                 config.start_lead_ticks = net::host::MIN_START_LEAD_TICKS;
             }
             config
@@ -2825,6 +2884,7 @@ impl App {
                         "Official race distance: {} laps",
                         official_lap_count(track_id.label())
                     )),
+                    TextLine::dim("Map data © OpenStreetMap contributors"),
                 ]
             }
             None => vec![TextLine::warn("Circuit map unavailable.")],
@@ -5449,7 +5509,7 @@ fn settings_description(selected: usize) -> &'static str {
         2 => "Drive with WASD or the arrow keys.",
         3 => "Choose Normal or Calm steering response.",
         4 => "Choose the 3D view camera.",
-        5 => "Pick 3D view, Textmode or Auto.",
+        5 => "Pick Auto, 3D view, 3D blocks or Textmode.",
         6 => "Choose the 3D view image size.",
         7 => "Turn sound on or off.",
         8 => "Set the audio volume.",
@@ -5533,10 +5593,10 @@ fn settings_card(profile: &Profile, selected: usize, audio_available: bool) -> S
             ),
             vec![
                 TextLine::new(
-                    "Auto picks the 3D view when the terminal supports it and Textmode otherwise.",
+                    "Auto shows the 3D view as pictures where the terminal can (Ghostty, kitty), else in block characters, else Textmode.",
                 ),
                 TextLine::new(
-                    "Textmode always works; 3D view falls back to Textmode when unavailable.",
+                    "3D blocks works in any terminal with many colors. Textmode is a map from above and needs no graphics card.",
                 ),
             ],
         ),

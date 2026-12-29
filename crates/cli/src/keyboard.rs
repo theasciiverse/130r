@@ -20,6 +20,11 @@ pub const HOLD_TTL: Duration = Duration::from_millis(250);
 /// quit and focus loss also clear held keys).
 pub const HOLD_SAFETY_CAP: Duration = Duration::from_secs(60);
 
+/// A release this soon after its press, several times in a row, comes from a
+/// console that makes releases up: a finger needs at least 40 ms.
+const INSTANT_RELEASE: Duration = Duration::from_millis(3);
+const INSTANT_RELEASES: u32 = 4;
+
 /// How the terminal reports a key that is being held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HoldMode {
@@ -60,14 +65,25 @@ fn hold_window(mode: HoldMode) -> Duration {
 pub struct HeldKeys {
     mode: HoldMode,
     slots: [(u32, Option<Instant>); 7],
-    throttle_latched: bool,
+    /// Bits that stay on without key releases until another key ends them.
+    latched: ActionState,
+    /// True on the race grid with a manual launch, where the brake key is the
+    /// clutch and has to be held together with a throttle key.
+    grid: bool,
+    /// When the last key went down, and how many keys in a row came up again
+    /// at once: see [`HeldKeys::key_up`].
+    last_press: Option<Instant>,
+    instant_releases: u32,
 }
 
 impl HeldKeys {
     pub fn new(mode: HoldMode) -> Self {
         Self {
             mode,
-            throttle_latched: false,
+            latched: ActionState::default(),
+            grid: false,
+            last_press: None,
+            instant_releases: 0,
             slots: [
                 (ActionState::THROTTLE, None),
                 (ActionState::BRAKE, None),
@@ -84,19 +100,36 @@ impl HeldKeys {
         self.mode
     }
 
+    /// Tells whether the car waits on the grid for a manual launch.
+    pub fn set_grid(&mut self, grid: bool) {
+        self.grid = grid;
+    }
+
     /// Without key releases the throttle stays on until a brake key: such a
-    /// terminal repeats only the last key pressed, so steering would lift.
+    /// terminal repeats only the last key pressed, so steering would lift. On
+    /// the grid the clutch and half throttle stay on too, and the throttle key
+    /// lets the clutch go.
     pub fn press(&mut self, bit: u32, now: Instant) {
         if self.mode == HoldMode::AutoRepeat {
             match bit {
-                ActionState::THROTTLE => self.throttle_latched = true,
+                ActionState::BRAKE if self.grid => self.latch(bit),
+                ActionState::HALF_THROTTLE if self.grid => {
+                    self.unlatch(ActionState::THROTTLE);
+                    self.latch(bit);
+                }
+                ActionState::THROTTLE => {
+                    self.unlatch(ActionState::BRAKE);
+                    self.unlatch(ActionState::HALF_THROTTLE);
+                    self.latch(bit);
+                }
                 ActionState::BRAKE | ActionState::HALF_BRAKE | ActionState::HALF_THROTTLE => {
-                    self.throttle_latched = false;
-                    self.release(ActionState::THROTTLE);
+                    self.latched = ActionState::default();
+                    self.release_slot(ActionState::THROTTLE);
                 }
                 _ => {}
             }
         }
+        self.last_press = Some(now);
         for (slot_bit, seen) in &mut self.slots {
             if *slot_bit == bit {
                 *seen = Some(now);
@@ -104,10 +137,43 @@ impl HeldKeys {
         }
     }
 
-    pub fn release(&mut self, bit: u32) {
-        if bit == ActionState::THROTTLE {
-            self.throttle_latched = false;
+    /// A key came up. A console that only forwards characters (Windows over
+    /// SSH, for one) reports every key as going up the moment it went down;
+    /// after a few of those the keys are treated as auto-repeating.
+    pub fn key_up(&mut self, bit: u32, now: Instant) {
+        let at_once = self
+            .last_press
+            .is_some_and(|down| now.saturating_duration_since(down) < INSTANT_RELEASE);
+        self.instant_releases = if at_once {
+            self.instant_releases + 1
+        } else {
+            0
+        };
+        if self.mode == HoldMode::ReleaseEvents && self.instant_releases >= INSTANT_RELEASES {
+            crate::debug_log::log("keys: releases come with the presses; using key repeat");
+            self.mode = HoldMode::AutoRepeat;
         }
+        if at_once && self.mode == HoldMode::AutoRepeat {
+            return;
+        }
+        self.release(bit);
+    }
+
+    /// Drops one held key.
+    pub fn release(&mut self, bit: u32) {
+        self.unlatch(bit);
+    }
+
+    fn latch(&mut self, bit: u32) {
+        self.latched = self.latched.with(bit, true);
+    }
+
+    fn unlatch(&mut self, bit: u32) {
+        self.latched = self.latched.with(bit, false);
+        self.release_slot(bit);
+    }
+
+    fn release_slot(&mut self, bit: u32) {
         for (slot_bit, seen) in &mut self.slots {
             if *slot_bit == bit {
                 *seen = None;
@@ -116,7 +182,7 @@ impl HeldKeys {
     }
 
     pub fn clear(&mut self) {
-        self.throttle_latched = false;
+        self.latched = ActionState::default();
         for (_, seen) in &mut self.slots {
             *seen = None;
         }
@@ -125,8 +191,10 @@ impl HeldKeys {
     pub fn apply(&self, now: Instant, actions: ActionState) -> ActionState {
         let window = hold_window(self.mode);
         let mut result = actions;
-        if self.throttle_latched {
-            result = result.with(ActionState::THROTTLE, true);
+        for (bit, _) in &self.slots {
+            if self.latched.contains(*bit) {
+                result = result.with(*bit, true);
+            }
         }
         for (bit, seen) in &self.slots {
             if let Some(stamp) = seen
@@ -216,28 +284,30 @@ mod tests {
     fn auto_repeat_mode_expires_a_key_after_the_hold_timeout() {
         let t0 = Instant::now();
         let mut held = HeldKeys::new(HoldMode::AutoRepeat);
-        held.press(ActionState::THROTTLE, t0);
+        held.press(ActionState::STEER_LEFT, t0);
         assert!(
             held.apply(t0 + Duration::from_millis(249), ActionState::default())
-                .throttle(),
+                .steer_left(),
             "the key stays active inside the 250 ms window"
         );
         assert!(
-            !held.apply(t0 + HOLD_TTL, ActionState::default()).throttle(),
+            !held
+                .apply(t0 + HOLD_TTL, ActionState::default())
+                .steer_left(),
             "the key expires at the 250 ms timeout without a repeat"
         );
 
         // A repeat refreshes the timestamp.
-        held.press(ActionState::THROTTLE, t0 + Duration::from_millis(200));
+        held.press(ActionState::STEER_LEFT, t0 + Duration::from_millis(200));
         assert!(
             held.apply(t0 + Duration::from_millis(400), ActionState::default())
-                .throttle(),
+                .steer_left(),
             "a repeat event keeps the key held"
         );
         assert!(
             !held
                 .apply(t0 + Duration::from_millis(450), ActionState::default())
-                .throttle(),
+                .steer_left(),
             "the key expires 250 ms after the repeat"
         );
 
@@ -248,6 +318,56 @@ mod tests {
             !held.apply(t0, ActionState::default()).throttle(),
             "release clears the key immediately"
         );
+    }
+
+    #[test]
+    fn without_releases_the_throttle_stays_on_until_the_brake() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(20);
+        let mut held = HeldKeys::new(HoldMode::AutoRepeat);
+        held.press(ActionState::THROTTLE, t0);
+        held.press(ActionState::STEER_LEFT, t0 + Duration::from_secs(1));
+        assert!(held.apply(later, ActionState::default()).throttle());
+        held.press(ActionState::BRAKE, later);
+        let braking = held.apply(later, ActionState::default());
+        assert!(braking.brake() && !braking.throttle());
+        let coasting = held.apply(later + HOLD_TTL, ActionState::default());
+        assert!(!coasting.brake() && !coasting.throttle());
+    }
+
+    #[test]
+    fn without_releases_the_grid_holds_clutch_and_revs_until_the_throttle() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(5);
+        let mut held = HeldKeys::new(HoldMode::AutoRepeat);
+        held.set_grid(true);
+        held.press(ActionState::BRAKE, t0);
+        held.press(ActionState::HALF_THROTTLE, t0 + Duration::from_secs(1));
+        let waiting = held.apply(later, ActionState::default());
+        assert!(waiting.brake() && waiting.half_throttle() && !waiting.throttle());
+        held.set_grid(false);
+        assert!(held.apply(later, ActionState::default()).brake());
+        held.press(ActionState::THROTTLE, later);
+        let away = held.apply(later, ActionState::default());
+        assert!(away.throttle() && !away.brake() && !away.half_throttle());
+    }
+
+    #[test]
+    fn made_up_releases_switch_to_key_repeat_and_real_taps_do_not() {
+        let mut t = Instant::now();
+        let mut held = HeldKeys::new(HoldMode::ReleaseEvents);
+        for _ in 0..20 {
+            held.press(ActionState::STEER_LEFT, t);
+            held.key_up(ActionState::STEER_LEFT, t + Duration::from_millis(45));
+            t += Duration::from_millis(100);
+        }
+        assert_eq!(held.mode(), HoldMode::ReleaseEvents);
+        for _ in 0..4 {
+            held.press(ActionState::STEER_LEFT, t);
+            held.key_up(ActionState::STEER_LEFT, t);
+            t += Duration::from_millis(33);
+        }
+        assert_eq!(held.mode(), HoldMode::AutoRepeat);
     }
 
     #[test]

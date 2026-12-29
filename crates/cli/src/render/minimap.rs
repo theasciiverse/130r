@@ -71,7 +71,11 @@ const LOCAL_HALF_WIDTH_M: f32 = 220.0;
 
 /// Block characters average many pixels anyway, so a coarser overlay will do.
 fn supersample() -> u32 {
-    if crate::cells::enabled() { 2 } else { SUPERSAMPLE }
+    if crate::cells::active() {
+        2
+    } else {
+        SUPERSAMPLE
+    }
 }
 
 /// A size in pixels, larger when the picture is shown in block characters.
@@ -81,7 +85,7 @@ fn px(size: f32) -> f32 {
 
 /// Twice the frame height divided by the panel side.
 fn panel_divisor() -> u32 {
-    if crate::cells::enabled() {
+    if crate::cells::active() {
         5
     } else {
         2 * PANEL_HEIGHT_DIVISOR
@@ -180,10 +184,7 @@ impl PanelRect {
         if width == 0 || height == 0 {
             return None;
         }
-        let side = (height * 2 / panel_divisor())
-            .max(1)
-            .min(width)
-            .min(height);
+        let side = (height * 2 / panel_divisor()).max(1).min(width).min(height);
         let margin = (height / PANEL_MARGIN_DIVISOR).max(1);
         let margin_x = margin.min(width - side);
         let margin_y = margin.min(height - side);
@@ -475,7 +476,8 @@ impl<'a> Minimap<'a> {
                 transform,
                 tile,
                 stroke_px,
-                dot_radius: (side / DOT_RADIUS_DIVISOR).clamp(px(MIN_DOT_RADIUS_PX), px(MAX_DOT_RADIUS_PX)),
+                dot_radius: (side / DOT_RADIUS_DIVISOR)
+                    .clamp(px(MIN_DOT_RADIUS_PX), px(MAX_DOT_RADIUS_PX)),
                 arrow_size: (side * ARROW_SIZE_FRACTION)
                     .clamp(px(MIN_ARROW_SIZE_PX), px(MAX_ARROW_SIZE_PX)),
             });

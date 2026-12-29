@@ -503,6 +503,7 @@ pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     adapter_name: String,
+    software: bool,
     width: u32,
     height: u32,
     color_texture: wgpu::Texture,
@@ -545,6 +546,7 @@ impl Renderer {
         .map_err(|err| format!("3D view needs a GPU adapter: {err}"))?;
         let info = adapter.get_info();
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
+        let software = info.device_type == wgpu::DeviceType::Cpu;
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .map_err(|err| format!("3D view could not create a GPU device: {err}"))?;
 
@@ -875,6 +877,7 @@ impl Renderer {
             device,
             queue,
             adapter_name,
+            software,
             width,
             height,
             color_texture: targets.color_texture,
@@ -899,6 +902,12 @@ impl Renderer {
             globals_scratch: Vec::with_capacity(272),
             instance_scratch: Vec::with_capacity(MAX_INSTANCES * 128),
         })
+    }
+
+    /// True when a processor draws the pictures because there is no graphics
+    /// card.
+    pub fn is_software(&self) -> bool {
+        self.software
     }
 
     pub fn adapter_name(&self) -> &str {

@@ -27,6 +27,7 @@ use engine::track::{TrackGeometry, TrackPack};
 
 use crate::audio_out::AudioSession;
 use crate::caps::{self, DisplayPath, EnvHints};
+use crate::hud_fit::{self, HudRows};
 use crate::keyboard::{HeldKeys, HoldMode, KeyboardEnhancement};
 use crate::paddock;
 use crate::textmode::{
@@ -40,6 +41,8 @@ const SEED: u64 = 130;
 const RENDER_FPS: u64 = 60;
 /// Longest frame delta fed to the accumulator, ms (avoids a spiral after a stall).
 const MAX_FRAME_GAP_MS: u64 = 100;
+/// How long Textmode says why there is no 3D view.
+const NOTE_TIME: Duration = Duration::from_secs(12);
 /// Engine speed at which the HUD shows the `SHIFT UP` cue with manual gears,
 /// rpm (tuned: 1,000 rpm below the 15,000 rpm rev limit, leaving roughly a
 /// tenth of a second to shift before the limiter cuts).
@@ -108,7 +111,7 @@ fn embedded_track_json(track_id: TrackId) -> Result<&'static str, String> {
 /// Loads and validates the production pack for `track_id`: the file named by
 /// `130R_TRACK_PATH` when set, otherwise the JSON embedded in the binary.
 pub fn load_track(track_id: TrackId) -> Result<TrackGeometry, String> {
-    let pack = if let Some(path) = env::var_os("130R_TRACK_PATH") {
+    let pack = if let Some(path) = engine::profile::env_setting("130R_TRACK_PATH") {
         TrackPack::load(Path::new(&path)).map_err(|err| err.to_string())?
     } else {
         let json = embedded_track_json(track_id)?;
@@ -321,7 +324,7 @@ pub fn run(
     let path = caps::chosen_display(&capability, settings.display_override);
     let keyboard = KeyboardEnhancement::enable();
     let outcome = match path {
-        DisplayPath::ThreeDView => {
+        DisplayPath::ThreeDView | DisplayPath::Blocks => {
             match crate::view3d::run(
                 &track,
                 track_id,
@@ -358,7 +361,7 @@ pub fn run(
     };
     drop(keyboard);
     let (outcome, log) = outcome?;
-    if let Some(path) = env::var_os("130R_SESSION_LOG") {
+    if let Some(path) = engine::profile::env_setting("130R_SESSION_LOG") {
         let path = PathBuf::from(path);
         log.save(&path)
             .map_err(|err| format!("could not save session log {}: {err}", path.display()))?;
@@ -374,7 +377,7 @@ type LoopExit = Result<(SessionOutcome, InputLog), String>;
 /// states in real time.
 pub(crate) fn apply_test_start(session: &mut Session) {
     #[cfg(debug_assertions)]
-    if std::env::var_os("130R_TEST_PIT_START").is_some() {
+    if engine::profile::env_setting("130R_TEST_PIT_START").is_some() {
         let start = {
             let track = session.track();
             let slot = session.snapshot().pit_box_slot;
@@ -396,7 +399,7 @@ pub(crate) fn apply_test_start(session: &mut Session) {
     // in under a second and PTY tests can watch the record and Ghost being
     // written to the Player profile. Debug builds only; never shipped.
     #[cfg(debug_assertions)]
-    if std::env::var_os("130R_TEST_LAP_START").is_some() {
+    if engine::profile::env_setting("130R_TEST_LAP_START").is_some() {
         let track = session.track();
         let s_m = (track.length_m() - 30.0).max(0.0);
         let frame = track.frame(s_m);
@@ -436,6 +439,8 @@ fn run_loop(
         config.preset.name(),
         team_name(team)
     ));
+    view.set_driving(bindings, hold_mode, false);
+    view.set_note(crate::view3d::take_fallback_reason());
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new(hold_mode);
     let mut pending = ActionState::default();
@@ -454,7 +459,7 @@ fn run_loop(
         let frame_start = Instant::now();
         let mut quit: Option<SessionOutcome> = None;
         while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
-            match event::read().map_err(|err| format!("terminal error: {err}"))? {
+            match crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))? {
                 Event::Key(key) => {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -527,6 +532,7 @@ fn run_loop(
         } else {
             0.0
         };
+        view.follow_keys(bindings, &held, false);
         view.render(&prev, &current, alpha, state)
             .map_err(|err| format!("terminal error: {err}"))?;
 
@@ -602,7 +608,7 @@ pub(crate) fn handle_live_key(
     };
     if let Some(bit) = hold_bit(action) {
         if key.kind == KeyEventKind::Release {
-            held.release(bit);
+            held.key_up(bit, Instant::now());
         } else {
             held.press(bit, Instant::now());
         }
@@ -661,7 +667,7 @@ pub(crate) fn handle_key(
             let action = action?;
             if let Some(bit) = hold_bit(action) {
                 if key.kind == KeyEventKind::Release {
-                    held.release(bit);
+                    held.key_up(bit, Instant::now());
                 } else {
                     held.press(bit, Instant::now());
                 }
@@ -681,7 +687,14 @@ pub(crate) struct View {
     pub(crate) colour: ColourMode,
     pub(crate) output: String,
     scratch: String,
+    /// The HUD before it is fitted to a narrow terminal.
+    wide: Grid,
+    hint_items: Vec<(u8, String)>,
     pub(crate) hints: String,
+    /// Why the 3D view is not shown, for the first seconds of a Textmode
+    /// session.
+    note: Option<(String, Instant)>,
+    hold: HoldMode,
     pub(crate) keys: Keys,
     preset: Preset,
     weather: WeatherPreset,
@@ -692,88 +705,94 @@ pub(crate) struct View {
     confirm_lines: [String; 4],
 }
 
-/// Key hint row for a live multiplayer race: no pause (Esc opens the leave
-/// confirmation), same driving keys as the scheme and Driving keys setting.
-pub(crate) fn live_hints(keys: Keys, bindings: &Bindings) -> String {
-    let mut hints = String::new();
-    match keys.preset {
-        Preset::Beginner => {
-            let _ = write!(
-                hints,
-                " {} throttle  {} brake  {}/{} steer  {} Boost  Esc leave race  {} camera",
-                key_label(bindings, keys, Action::Throttle),
-                key_label(bindings, keys, Action::Brake),
-                key_label(bindings, keys, Action::SteerLeft),
-                key_label(bindings, keys, Action::SteerRight),
-                key_label(bindings, keys, Action::Boost),
-                key_label(bindings, keys, Action::CameraCycle),
-            );
-        }
-        Preset::Advanced => {
-            let _ = write!(
-                hints,
-                " Esc leave race  {} reset to track  {}/{} half pedals  {}/{} shift  {} aero  {} overtake  {} Boost  {}/{} brake bias  {} MFD  {} limiter",
-                key_label(bindings, keys, Action::ResetToTrack),
-                key_label(bindings, keys, Action::HalfThrottle),
-                key_label(bindings, keys, Action::HalfBrake),
-                key_label(bindings, keys, Action::GearDown),
-                key_label(bindings, keys, Action::GearUp),
-                key_label(bindings, keys, Action::ActiveAero),
-                key_label(bindings, keys, Action::OvertakeMode),
-                key_label(bindings, keys, Action::Boost),
-                key_label(bindings, keys, Action::BrakeBiasRearward),
-                key_label(bindings, keys, Action::BrakeBiasForward),
-                key_label(bindings, keys, Action::MfdOpen),
-                key_label(bindings, keys, Action::PitLimiter),
-            );
-        }
-    }
-    hints
-}
-
-/// Key hint row for the scheme: Beginner lists only its reduced key set,
-/// Advanced lists every 2026 control.
-fn hints_for(bindings: &Bindings, keys: Keys) -> String {
-    let mut hints = String::new();
-    match keys.preset {
-        Preset::Beginner => {
-            let _ = write!(
-                hints,
-                " {} throttle  {} brake  {}/{} steer  {} Boost  {} pause  {} camera",
-                key_label(bindings, keys, Action::Throttle),
-                key_label(bindings, keys, Action::Brake),
-                key_label(bindings, keys, Action::SteerLeft),
-                key_label(bindings, keys, Action::SteerRight),
-                key_label(bindings, keys, Action::Boost),
-                key_label(bindings, keys, Action::Pause),
-                key_label(bindings, keys, Action::CameraCycle),
-            );
-        }
-        Preset::Advanced => {
-            let _ = write!(
-                hints,
-                " {} pause  {} reset to track  {}/{} half pedals  {}/{} shift  {} aero  {} overtake  {} Boost  {}/{} brake bias  {} MFD  {} limiter",
-                key_label(bindings, keys, Action::Pause),
-                key_label(bindings, keys, Action::ResetToTrack),
-                key_label(bindings, keys, Action::HalfThrottle),
-                key_label(bindings, keys, Action::HalfBrake),
-                key_label(bindings, keys, Action::GearDown),
-                key_label(bindings, keys, Action::GearUp),
-                key_label(bindings, keys, Action::ActiveAero),
-                key_label(bindings, keys, Action::OvertakeMode),
-                key_label(bindings, keys, Action::Boost),
-                key_label(bindings, keys, Action::BrakeBiasRearward),
-                key_label(bindings, keys, Action::BrakeBiasForward),
-                key_label(bindings, keys, Action::MfdOpen),
-                key_label(bindings, keys, Action::PitLimiter),
-            );
+/// Key hints for the scheme, each with a rank: narrow terminals leave out the
+/// highest ranks first. Beginner lists only its reduced key set, Advanced every
+/// 2026 control. A live race has no pause: Esc opens the leave confirmation.
+fn hint_items(bindings: &Bindings, keys: Keys, hold: HoldMode, live: bool) -> Vec<(u8, String)> {
+    let key = |action| key_label(bindings, keys, action);
+    let pair = |first, second| format!("{}/{}", key(first), key(second));
+    let leave = if live {
+        "Esc leave race".to_string()
+    } else {
+        format!("{} pause", key(Action::Pause))
+    };
+    let steer = pair(Action::SteerLeft, Action::SteerRight);
+    let boost = format!("{} Boost", key(Action::Boost));
+    let camera = format!("{} camera", key(Action::CameraCycle));
+    match (keys.preset, hold) {
+        (Preset::Beginner, HoldMode::ReleaseEvents) => vec![
+            (0, format!("{} throttle", key(Action::Throttle))),
+            (0, format!("{} brake", key(Action::Brake))),
+            (0, format!("{steer} steer")),
+            (1, boost),
+            (0, leave),
+            (2, camera),
+        ],
+        (Preset::Beginner, HoldMode::AutoRepeat) => vec![
+            (0, format!("{} throttle stays on", key(Action::Throttle))),
+            (0, format!("{} brake", key(Action::Brake))),
+            (0, format!("{steer} steer")),
+            (1, boost),
+            (0, leave),
+            (2, camera),
+        ],
+        (Preset::Advanced, _) => {
+            let mut items = vec![
+                (0, leave),
+                (6, format!("{} reset to track", key(Action::ResetToTrack))),
+                (
+                    7,
+                    format!(
+                        "{} half pedals",
+                        pair(Action::HalfThrottle, Action::HalfBrake)
+                    ),
+                ),
+                (
+                    0,
+                    format!("{} shift", pair(Action::GearDown, Action::GearUp)),
+                ),
+                (1, format!("{} aero", key(Action::ActiveAero))),
+                (2, format!("{} overtake", key(Action::OvertakeMode))),
+                (3, boost),
+                (
+                    8,
+                    format!(
+                        "{} brake bias",
+                        pair(Action::BrakeBiasRearward, Action::BrakeBiasForward)
+                    ),
+                ),
+                (4, format!("{} MFD", key(Action::MfdOpen))),
+                (5, format!("{} limiter", key(Action::PitLimiter))),
+            ];
+            if hold == HoldMode::AutoRepeat {
+                let stays_on = format!(
+                    "{} throttle stays on until {}",
+                    key(Action::Throttle),
+                    key(Action::Brake)
+                );
+                items.insert(1, (0, stays_on));
+            }
+            items
         }
     }
-    hints
 }
 
 /// Launch guidance shown during the pre-start window and red lights.
-fn start_guidance_for(bindings: &Bindings, keys: Keys) -> String {
+fn start_guidance_for(bindings: &Bindings, keys: Keys, hold: HoldMode) -> String {
+    if hold == HoldMode::AutoRepeat {
+        return match keys.preset {
+            Preset::Beginner => format!(
+                "Press {} throttle, it stays on - launch assist releases the car at lights out",
+                key_label(bindings, keys, Action::Throttle)
+            ),
+            Preset::Advanced => format!(
+                "Press {} clutch, then {} for revs: both stay on; press {} at lights out",
+                key_label(bindings, keys, Action::Brake),
+                key_label(bindings, keys, Action::HalfThrottle),
+                key_label(bindings, keys, Action::Throttle)
+            ),
+        };
+    }
     match keys.preset {
         Preset::Beginner => format!(
             "Hold {} throttle - launch assist holds the car and releases it at lights out",
@@ -799,8 +818,10 @@ impl View {
         weather: WeatherPreset,
     ) -> Self {
         let preset = keys.preset;
-        let hints = hints_for(bindings, keys);
-        let start_guidance = start_guidance_for(bindings, keys);
+        let hold = HoldMode::ReleaseEvents;
+        let hint_items = hint_items(bindings, keys, hold, false);
+        let hints = hud_fit::fit_hints(&hint_items, cols.saturating_sub(1));
+        let start_guidance = start_guidance_for(bindings, keys, hold);
         let pause_key = key_label(bindings, keys, Action::Pause);
         Self {
             grid: Grid::new(cols.max(1), rows.max(1)),
@@ -814,7 +835,11 @@ impl View {
             colour: ColourMode::detect(),
             output: String::with_capacity(cols.max(1) * rows.max(1) * 8),
             scratch: String::with_capacity(128),
+            wide: Grid::new(hud_fit::WIDE_COLS, hud_fit::WIDE_ROWS),
+            hint_items,
             hints,
+            note: None,
+            hold,
             keys,
             preset,
             weather,
@@ -837,6 +862,110 @@ impl View {
                 "Y    Quit to main menu".to_string(),
                 "N    Keep driving".to_string(),
             ],
+        }
+    }
+
+    /// Writes the key hints and the launch guidance for how the terminal
+    /// reports held keys; a `live` race has no pause.
+    pub(crate) fn set_driving(&mut self, bindings: &Bindings, hold: HoldMode, live: bool) {
+        self.hold = hold;
+        self.hint_items = hint_items(bindings, self.keys, hold, live);
+        self.start_guidance = start_guidance_for(bindings, self.keys, hold);
+        self.fit_hints();
+    }
+
+    /// Keeps the hints in step with `held`, which may find out during the
+    /// session that no key releases are reported.
+    pub(crate) fn follow_keys(&mut self, bindings: &Bindings, held: &HeldKeys, live: bool) {
+        if held.mode() != self.hold {
+            self.set_driving(bindings, held.mode(), live);
+        }
+    }
+
+    fn fit_hints(&mut self) {
+        self.hints = hud_fit::fit_hints(&self.hint_items, self.grid.cols().saturating_sub(1));
+    }
+
+    /// Shows `note` above the key hints for the first seconds of the session.
+    pub(crate) fn set_note(&mut self, note: Option<String>) {
+        self.note = note.map(|text| (text, Instant::now()));
+    }
+
+    /// Draws the key hints on the last row and the note, while it is fresh,
+    /// above them.
+    pub(crate) fn draw_footer(&mut self) {
+        let footer = self.grid.rows().saturating_sub(1);
+        self.grid.put_str(1, footer, &self.hints, INK_DIM, false);
+        if let Some((note, since)) = &self.note
+            && since.elapsed() < NOTE_TIME
+        {
+            let width = self.grid.cols().saturating_sub(2);
+            paddock::put_clipped(
+                &mut self.grid,
+                2,
+                footer.saturating_sub(1),
+                width,
+                note,
+                INK_WARN,
+                false,
+            );
+        }
+    }
+
+    /// Draws the HUD of the running session into the first `rows` rows: five,
+    /// or four in the block view. Narrow terminals and the four-row HUD show
+    /// the most useful fields, see [`hud_fit`].
+    pub(crate) fn draw_session_hud(
+        &mut self,
+        snapshot: &SessionSnapshot,
+        race: Option<&RaceSnapshot>,
+        qualifying: Option<&QualifyingSnapshot>,
+        rows: usize,
+    ) {
+        crate::debug_log::snapshot(|| {
+            let mut line = format!(
+                "car lap {} s {:.0} m speed {:.0} km/h gear {} throttle {:.2} brake {:.2} steer {:+.2} off track {} pit {:?}",
+                snapshot.lap,
+                snapshot.s_m,
+                snapshot.speed_kmh,
+                snapshot.gear,
+                snapshot.throttle,
+                snapshot.brake,
+                snapshot.steer_input,
+                snapshot.off_track,
+                snapshot.pit_phase,
+            );
+            if let Some(race) = race {
+                let _ = write!(
+                    line,
+                    " race {:?} position {}/{}",
+                    race.phase,
+                    race.player_position,
+                    race.cars.len()
+                );
+            }
+            line
+        });
+        let fitted = rows < hud_fit::WIDE_ROWS || self.grid.cols() < hud_fit::FULL_COLS;
+        if fitted {
+            self.wide.clear();
+            std::mem::swap(&mut self.grid, &mut self.wide);
+        }
+        let mut kind = HudRows::Driving;
+        match (race, qualifying) {
+            (Some(race), _) if race.phase.is_racing() => self.draw_race_hud(race),
+            (Some(race), _) => {
+                kind = HudRows::Start;
+                self.draw_start_hud(race);
+            }
+            (None, Some(qualifying)) => self.draw_qualifying_hud(qualifying),
+            (None, None) => self.draw_hud(snapshot),
+        }
+        if fitted {
+            std::mem::swap(&mut self.grid, &mut self.wide);
+            let manual = self.preset == Preset::Advanced;
+            hud_fit::fit(&self.wide, &mut self.grid, kind, manual, rows);
+            self.draw_title();
         }
     }
 
@@ -1662,6 +1791,7 @@ impl View {
             self.preset.assists().racing_line,
             self.weather,
         );
+        self.fit_hints();
     }
 
     fn render(
@@ -1685,9 +1815,8 @@ impl View {
         }
         self.map.draw_car(&mut self.grid, &pose);
         self.map.draw_pit_box(&mut self.grid, current);
-        self.draw_hud(current);
-        let footer = self.grid.rows().saturating_sub(1);
-        self.grid.put_str(1, footer, &self.hints, INK_DIM, false);
+        self.draw_session_hud(current, None, None, hud_fit::WIDE_ROWS);
+        self.draw_footer();
         if current.mfd.open {
             self.draw_mfd_panel(current);
         }
@@ -1709,10 +1838,13 @@ impl View {
     /// Draws the session HUD rows (title, speed/gear, laps, sectors, flags)
     /// into the grid. Shared by Textmode and the 3D view's text rows.
     pub(crate) fn draw_hud(&mut self, s: &SessionSnapshot) {
-        let grid = &mut self.grid;
-        let scratch = &mut self.scratch;
+        self.draw_title();
+        self.draw_telemetry(s);
+    }
 
-        // Row 0: title, with the live link tag right-aligned when present.
+    /// Row 0: title, with the live link tag right-aligned when present.
+    fn draw_title(&mut self) {
+        let grid = &mut self.grid;
         let tag_w = self
             .link_tag
             .as_ref()
@@ -1723,13 +1855,20 @@ impl View {
         } else {
             title_w
         };
-        paddock::put_clipped(grid, 1, 0, max_title, &self.title, INK_ACCENT, true);
+        let title = hud_fit::fit_title(&self.title, max_title);
+        paddock::put_clipped(grid, 1, 0, max_title, title, INK_ACCENT, true);
         if let Some(tag) = &self.link_tag {
             let width = tag.chars().count();
             if width < grid.cols() {
                 paddock::put_clipped(grid, grid.cols() - width, 0, width, tag, INK_VALUE, true);
             }
         }
+    }
+
+    /// Rows 1 to 4: speed and pedals, laps, sectors and flags.
+    fn draw_telemetry(&mut self, s: &SessionSnapshot) {
+        let grid = &mut self.grid;
+        let scratch = &mut self.scratch;
 
         // Row 1: speed, gear, RPM, pedals, aero and Boost.
         let mut col = put_fmt(grid, scratch, 1, 1, INK_LABEL, false, format_args!("SPEED"));
@@ -2791,13 +2930,20 @@ fn draw_bar(grid: &mut Grid, col: usize, row: usize, value: f64, width: usize, i
     col + width
 }
 
-/// One-line pause/quit status text for the 3D view's bottom status row.
+/// One-line pause/quit status text for the 3D view's bottom status row, no
+/// longer than `width` where that is possible.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the status row depends on the pause state, camera, keys, display and width"
+)]
 pub(crate) fn status_line(
     state: PauseState,
     camera: Camera,
     look_back: bool,
     bindings: &Bindings,
     keys: Keys,
+    blocks: bool,
+    width: usize,
 ) -> String {
     match state {
         PauseState::Running if look_back => format!(
@@ -2805,20 +2951,33 @@ pub(crate) fn status_line(
             key_label(bindings, keys, Action::LookBack),
             camera.label()
         ),
-        PauseState::Running => format!(
-            " Camera: {}   {} cycles camera   hold {} Look back   resolution steps automatically",
-            camera.label(),
-            key_label(bindings, keys, Action::CameraCycle),
-            key_label(bindings, keys, Action::LookBack),
-        ),
+        PauseState::Running => {
+            let cycle = key_label(bindings, keys, Action::CameraCycle);
+            let back = key_label(bindings, keys, Action::LookBack);
+            let short = format!(
+                " Camera: {}   {cycle} cycles camera   hold {back} Look back",
+                camera.label()
+            );
+            let last = if blocks {
+                "M whole map"
+            } else {
+                "resolution steps automatically"
+            };
+            hud_fit::first_fitting(&[format!("{short}   {last}"), short], width)
+        }
         PauseState::Paused => format!(
             " PAUSED - session clock frozen.   {} resume   Q quit session",
             key_label(bindings, keys, Action::Pause)
         ),
-        PauseState::ConfirmQuit => {
-            " Quit session? Your lap times will be lost.   Y quit to main menu   N keep driving"
-                .to_string()
-        }
+        PauseState::ConfirmQuit => hud_fit::first_fitting(
+            &[
+                " Quit session? Your lap times will be lost.   Y quit to main menu   N keep driving"
+                    .to_string(),
+                " Quit session? Lap times will be lost.   Y quit to menu   N keep driving"
+                    .to_string(),
+            ],
+            width,
+        ),
     }
 }
 

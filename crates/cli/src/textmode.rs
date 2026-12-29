@@ -2,13 +2,14 @@
 //! 24-bit colour or 256-colour fallback, and the static circuit map layer drawn
 //! from any loaded track pack.
 
-use std::env;
 use std::f64::consts::PI;
 use std::fmt::Write as _;
 
 use engine::car::WeatherPreset;
 use engine::session::{PitPhase, Pose, SessionSnapshot};
 use engine::track::TrackGeometry;
+
+use crate::caps::{EnvHints, classify_env};
 
 /// Whether the terminal gets 24-bit colour or the 256-colour fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,19 +19,16 @@ pub enum ColourMode {
 }
 
 impl ColourMode {
-    /// Reads the terminal environment: `COLORTERM` naming truecolor or 24bit
-    /// selects 24-bit colour; anything else uses the 256-colour fallback.
+    /// 24-bit colour in terminals known for it, else the 256-colour fallback.
     pub fn detect() -> Self {
-        match env::var("COLORTERM") {
-            Ok(value) => {
-                let lower = value.to_ascii_lowercase();
-                if lower.contains("truecolor") || lower.contains("24bit") {
-                    ColourMode::TrueColor
-                } else {
-                    ColourMode::Ansi256
-                }
-            }
-            Err(_) => ColourMode::Ansi256,
+        Self::from_truecolour(classify_env(&EnvHints::from_env()).truecolour)
+    }
+
+    pub fn from_truecolour(truecolour: bool) -> Self {
+        if truecolour {
+            ColourMode::TrueColor
+        } else {
+            ColourMode::Ansi256
         }
     }
 }
@@ -312,6 +310,38 @@ impl Grid {
                 bold,
                 bg: Some(bg),
             };
+        }
+    }
+
+    /// Colour of the cell at `col`, `row`; `None` outside the grid.
+    pub fn ink(&self, col: usize, row: usize) -> Option<Ink> {
+        (col < self.cols && row < self.rows).then(|| self.cells[row * self.cols + col].ink)
+    }
+
+    /// Character of the cell at `col`, `row`; a space outside the grid.
+    pub fn glyph(&self, col: usize, row: usize) -> char {
+        if col < self.cols && row < self.rows {
+            self.cells[row * self.cols + col].ch
+        } else {
+            ' '
+        }
+    }
+
+    /// Copies the cells `start..end` of `row` to `out` at `to_row`, `to_col`.
+    pub fn copy_to(
+        &self,
+        row: usize,
+        start: usize,
+        end: usize,
+        out: &mut Grid,
+        to_row: usize,
+        to_col: usize,
+    ) {
+        for col in start..end.min(self.cols) {
+            let at = to_col + col - start;
+            if row < self.rows && at < out.cols && to_row < out.rows {
+                out.cells[to_row * out.cols + at] = self.cells[row * self.cols + col];
+            }
         }
     }
 

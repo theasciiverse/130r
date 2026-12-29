@@ -45,7 +45,7 @@ const RELAY_ONLY_ENV: &str = "130R_MP_RELAY_ONLY";
 fn relay_only_hook_enabled() -> bool {
     #[cfg(debug_assertions)]
     {
-        env::var(RELAY_ONLY_ENV).ok().as_deref() == Some("1")
+        engine::profile::env_text(RELAY_ONLY_ENV).as_deref() == Some("1")
     }
     #[cfg(not(debug_assertions))]
     {
@@ -261,10 +261,10 @@ pub(crate) fn create_host_link(
     connection: HostConnection,
 ) -> Result<HostLink, String> {
     #[cfg(debug_assertions)]
-    if env::var("130R_MP_TEST").ok().as_deref() == Some("host") {
+    if engine::profile::env_text("130R_MP_TEST").as_deref() == Some("host") {
         return test_net::host_link();
     }
-    let relay_url = std::env::var(RELAY_URL_ENV).ok();
+    let relay_url = engine::profile::env_text(RELAY_URL_ENV);
     let config = host_transport_config(connection, relay_url.as_deref())?;
     let force_relay_only = connection == HostConnection::Online && relay_only_hook_enabled();
     let config = relay_only_probe_config(config, force_relay_only);
@@ -298,10 +298,10 @@ pub(crate) fn create_host_link(
 /// `IrohTransport` that can dial both Online relay tickets and Direct tickets.
 pub(crate) fn create_client_link(runtime: &MpRuntime) -> Result<ClientLink, String> {
     #[cfg(debug_assertions)]
-    if env::var("130R_MP_TEST").ok().as_deref() == Some("client") {
+    if engine::profile::env_text("130R_MP_TEST").as_deref() == Some("client") {
         return test_net::client_link();
     }
-    let relay_url = std::env::var(RELAY_URL_ENV).ok();
+    let relay_url = engine::profile::env_text(RELAY_URL_ENV);
     let config = client_transport_config(relay_url.as_deref())?;
     let config = relay_only_probe_config(config, relay_only_hook_enabled());
     let transport = runtime
@@ -389,7 +389,7 @@ pub(crate) fn validate_ticket(text: &str) -> Result<String, String> {
         return Err("That ticket is too long.".to_string());
     }
     #[cfg(debug_assertions)]
-    if env::var("130R_MP_TEST").ok().as_deref() == Some("client") {
+    if engine::profile::env_text("130R_MP_TEST").as_deref() == Some("client") {
         let valid = trimmed
             .strip_prefix("inmem:")
             .is_some_and(|id| id.parse::<u64>().is_ok());
@@ -504,15 +504,14 @@ pub(crate) fn bye_reason_text(reason: ByeReason) -> &'static str {
 /// Compiled out of release builds; production play never calls it.
 pub(crate) fn apply_live_fast_start(host: &mut HostSession) {
     #[cfg(debug_assertions)]
-    if env::var_os("130R_MP_FAST_START").is_some() {
+    if engine::profile::env_setting("130R_MP_FAST_START").is_some() {
         let seats = host.lobby().players.len();
         let Some(race) = host.debug_race_mut() else {
             return;
         };
         race.start_on_final_lap();
         race.skip_start_sequence();
-        let lead_m = env::var("130R_MP_FAST_START_LEAD_M")
-            .ok()
+        let lead_m = engine::profile::env_text("130R_MP_FAST_START_LEAD_M")
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|value| value.is_finite() && *value > 0.0)
             .unwrap_or(20.0);
@@ -556,7 +555,7 @@ mod test_net {
     /// Simulated transport path kind for tests: `130R_MP_TEST_PATH=direct`
     /// or `relay`; unset means the transport does not report a path.
     fn test_path() -> Option<LinkPath> {
-        match std::env::var("130R_MP_TEST_PATH").ok().as_deref() {
+        match engine::profile::env_text("130R_MP_TEST_PATH").as_deref() {
             Some("direct") => Some(LinkPath::Direct),
             Some("relay") => Some(LinkPath::Relayed),
             _ => None,
@@ -620,8 +619,7 @@ mod test_net {
         fn new() -> Result<(Self, String), String> {
             let network = InMemoryNetwork::new();
             let (host, ticket) = network.host(130);
-            let count = std::env::var("130R_MP_TEST_BOTS")
-                .ok()
+            let count = engine::profile::env_text("130R_MP_TEST_BOTS")
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, BOT_NAMES.len());
@@ -694,7 +692,7 @@ mod test_net {
 
     impl ClientScenario {
         fn from_env() -> Self {
-            match std::env::var("130R_MP_TEST_HOST").ok().as_deref() {
+            match engine::profile::env_text("130R_MP_TEST_HOST").as_deref() {
                 Some("full") => Self::Full,
                 Some("racing") => Self::Racing,
                 Some("host-leaves") => Self::HostLeavesLobby,
@@ -1274,7 +1272,7 @@ mod tests {
     #[test]
     #[ignore = "opens real UDP sockets; run with 130R_NET_PROBE=1"]
     fn real_transport_direct_lobby_race_results_and_path_tags() {
-        if std::env::var("130R_NET_PROBE").ok().as_deref() != Some("1") {
+        if engine::profile::env_text("130R_NET_PROBE").as_deref() != Some("1") {
             return;
         }
         if !cfg!(debug_assertions) {
@@ -1321,7 +1319,7 @@ mod tests {
     #[test]
     #[ignore = "opens real UDP sockets and contacts N0 relays; run with 130R_NET_PROBE=1"]
     fn real_transport_online_n0_lobby_race_results_and_path_tags() {
-        if std::env::var("130R_NET_PROBE").ok().as_deref() != Some("1") {
+        if engine::profile::env_text("130R_NET_PROBE").as_deref() != Some("1") {
             return;
         }
         if !cfg!(debug_assertions) {

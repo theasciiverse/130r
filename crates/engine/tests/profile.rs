@@ -14,7 +14,7 @@ use engine::input::{Action, BindingConflict, Bindings, Key, Layout, Preset, Stee
 use engine::profile::{
     Camera, DEFAULT_VOLUME, DisplayOverride, DrivingKeys, PROFILE_FILE_NAME,
     PROFILE_SCHEMA_VERSION, Profile, ProfileError, ResolutionTier, Settings, SteeringResponse,
-    profile_path, validate_name,
+    copy_profile, profile_path, validate_name,
 };
 
 struct TempDir(PathBuf);
@@ -178,11 +178,12 @@ fn settings_choices_use_the_glossary_labels_and_cycle() {
 
     assert_eq!(
         DisplayOverride::ALL.map(DisplayOverride::label),
-        ["Auto", "3D view", "Textmode"]
+        ["Auto", "3D view", "3D blocks", "Textmode"]
     );
     assert_eq!(DisplayOverride::default(), DisplayOverride::Auto);
     assert_eq!(DisplayOverride::Auto.next(), DisplayOverride::ThreeD);
-    assert_eq!(DisplayOverride::ThreeD.next(), DisplayOverride::Textmode);
+    assert_eq!(DisplayOverride::ThreeD.next(), DisplayOverride::Blocks);
+    assert_eq!(DisplayOverride::Blocks.next(), DisplayOverride::Textmode);
     assert_eq!(DisplayOverride::Textmode.next(), DisplayOverride::Auto);
 
     assert_eq!(
@@ -972,4 +973,22 @@ fn an_invalid_name_is_refused_on_rename_and_on_save() {
         Err(ProfileError::InvalidName)
     ));
     assert!(!profile_path(dir).exists());
+}
+
+#[test]
+fn an_old_profile_is_copied_once_and_never_over_a_newer_one() {
+    let temp = TempDir::new("adopt-old");
+    let (old, new) = (temp.path().join("old"), temp.path().join("new/130r"));
+    assert!(
+        !copy_profile(&old, &new).unwrap(),
+        "there is no old profile"
+    );
+    fs::create_dir_all(&old).unwrap();
+    fs::write(profile_path(&old), "old").unwrap();
+    assert!(copy_profile(&old, &new).unwrap());
+    assert_eq!(fs::read_to_string(profile_path(&new)).unwrap(), "old");
+    fs::write(profile_path(&new), "new").unwrap();
+    assert!(!copy_profile(&old, &new).unwrap());
+    assert_eq!(fs::read_to_string(profile_path(&new)).unwrap(), "new");
+    assert_eq!(fs::read_to_string(profile_path(&old)).unwrap(), "old");
 }

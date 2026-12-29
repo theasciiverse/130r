@@ -20,13 +20,14 @@ use engine::qualifying::{
 };
 use engine::race::{RaceConfig, RaceSession, RaceSnapshot, official_lap_count};
 use engine::roster::selected_team;
-use engine::session::{Pose, interpolate_pose};
+use engine::session::{Pose, SessionSnapshot, interpolate_pose};
 use engine::sim::TickAccumulator;
 use engine::track::TrackGeometry;
 use net::{ClientSession, HostSession};
 
 use crate::audio_out::AudioSession;
 use crate::caps::{self, Capability, DisplayPath, EnvHints};
+use crate::hud_fit::WIDE_ROWS;
 use crate::keyboard::{HeldKeys, HoldMode, KeyboardEnhancement};
 use crate::multiplayer::PathReporter;
 use crate::paddock::{self, HeaderProfile, Rect};
@@ -393,7 +394,7 @@ fn qualifying_phase(
     hold_mode: HoldMode,
 ) -> Result<PhaseEnd<QualifyingSnapshot>, String> {
     match path {
-        DisplayPath::ThreeDView => {
+        DisplayPath::ThreeDView | DisplayPath::Blocks => {
             match view3d::run_qualifying(
                 track,
                 config,
@@ -450,7 +451,7 @@ fn race_phase(
     hold_mode: HoldMode,
 ) -> Result<PhaseEnd<RaceSnapshot>, String> {
     match path {
-        DisplayPath::ThreeDView => {
+        DisplayPath::ThreeDView | DisplayPath::Blocks => {
             match view3d::run_race(
                 track,
                 config,
@@ -507,11 +508,11 @@ impl QualifyingTestHook {
     pub(crate) fn from_env() -> Self {
         #[cfg(debug_assertions)]
         {
-            let sprint = std::env::var_os("130R_QUALIFY_SPRINT").is_some();
+            let sprint = engine::profile::env_setting("130R_QUALIFY_SPRINT").is_some();
             Self {
-                short: sprint || std::env::var_os("130R_QUALIFY_SHORT").is_some(),
+                short: sprint || engine::profile::env_setting("130R_QUALIFY_SHORT").is_some(),
                 sprint,
-                invalid: std::env::var_os("130R_QUALIFY_INVALID").is_some(),
+                invalid: engine::profile::env_setting("130R_QUALIFY_INVALID").is_some(),
                 flying_placed: false,
             }
         }
@@ -564,11 +565,11 @@ fn place_before_line(qualifying: &mut QualifyingSession, distance_m: f64, d_m: f
 /// 30 m/s, so a Career round finishes in under a second.
 pub(crate) fn apply_test_start(race: &mut RaceSession) {
     #[cfg(debug_assertions)]
-    if std::env::var_os("130R_RACE_FINAL_LAP").is_some() {
+    if engine::profile::env_setting("130R_RACE_FINAL_LAP").is_some() {
         race.start_on_final_lap();
     }
     #[cfg(debug_assertions)]
-    if std::env::var_os("130R_RACE_FAST_START").is_some() {
+    if engine::profile::env_setting("130R_RACE_FAST_START").is_some() {
         race.start_on_final_lap();
         race.skip_start_sequence();
         let line_s = race.track().length_m() - 20.0;
@@ -826,7 +827,7 @@ fn live_phase(
     hold_mode: HoldMode,
 ) -> Result<LiveEnd, String> {
     match path {
-        DisplayPath::ThreeDView => {
+        DisplayPath::ThreeDView | DisplayPath::Blocks => {
             let info = view3d::LiveRaceInfo {
                 mode_title: "Multiplayer",
                 player_name: &viewer.player_name,
@@ -901,11 +902,11 @@ fn run_text_loop(
     let keys = Keys::new(preset, settings.driving_keys);
     let mut view = View::new(track, cols as usize, rows as usize, bindings, keys, weather);
     view.set_title(title.to_string());
-    if live {
-        view.hints = session_ui::live_hints(keys, bindings);
-    }
+    view.set_driving(bindings, hold_mode, live);
+    view.set_note(crate::view3d::take_fallback_reason());
     let mut state = PauseState::Running;
     let mut leave_dialog = false;
+    let mut player: Option<SessionSnapshot> = None;
     let mut held = HeldKeys::new(hold_mode);
     let mut pending = ActionState::default();
     let frame_budget = Duration::from_nanos(1_000_000_000 / RENDER_FPS);
@@ -917,7 +918,7 @@ fn run_text_loop(
         let frame_start = Instant::now();
         let mut quit: Option<SessionOutcome> = None;
         while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
-            match event::read().map_err(|err| format!("terminal error: {err}"))? {
+            match crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))? {
                 Event::Key(key) => {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -976,7 +977,7 @@ fn run_text_loop(
             let mut sampler = || {
                 let actions = held.apply(Instant::now(), pending);
                 pending = ActionState::default();
-                actions
+                crate::bot::drive_seen(track, player.as_ref(), actions)
             };
             source.step(now, 0, &mut sampler);
         } else if state == PauseState::Running {
@@ -989,7 +990,7 @@ fn run_text_loop(
             let mut sampler = || {
                 let actions = held.apply(Instant::now(), pending);
                 pending = ActionState::default();
-                actions
+                crate::bot::drive_seen(track, player.as_ref(), actions)
             };
             source.step(now, elapsed_ns, &mut sampler);
         } else {
@@ -997,8 +998,11 @@ fn run_text_loop(
         }
 
         let frame_view = source.frame(now, state != PauseState::Running);
+        view.follow_keys(bindings, &held, live);
         if let Some(frame) = &frame_view {
             audio.publish(frame.current.player);
+            player = Some(frame.current.player);
+            held.set_grid(manual_launch(preset, frame.current));
         }
         if live {
             if source.is_finished()
@@ -1077,6 +1081,8 @@ fn run_qualifying_textmode(
         player_name,
         selected_team(config.team).name
     ));
+    view.set_driving(bindings, hold_mode, false);
+    view.set_note(crate::view3d::take_fallback_reason());
     let mut state = PauseState::Running;
     let mut held = HeldKeys::new(hold_mode);
     let mut pending = ActionState::default();
@@ -1093,7 +1099,7 @@ fn run_qualifying_textmode(
         let frame_start = Instant::now();
         let mut quit: Option<SessionOutcome> = None;
         while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
-            match event::read().map_err(|err| format!("terminal error: {err}"))? {
+            match crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))? {
                 Event::Key(key) => {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1136,6 +1142,7 @@ fn run_qualifying_textmode(
             for _ in 0..due {
                 let actions = held.apply(Instant::now(), pending);
                 pending = ActionState::default();
+                let actions = crate::bot::drive(track, &qualifying.snapshot().player, actions);
                 qualifying.tick(actions);
             }
             if due > 0 {
@@ -1157,6 +1164,7 @@ fn run_qualifying_textmode(
         } else {
             0.0
         };
+        view.follow_keys(bindings, &held, false);
         draw_qualifying_textmode(&mut view, &prev, &current, alpha, state, bindings, keys)
             .map_err(|err| format!("terminal error: {err}"))?;
 
@@ -1185,10 +1193,8 @@ fn draw_qualifying_textmode(
     let player_pose = interpolate_pose(&prev.player, &current.player, alpha);
     view.map.draw_car(&mut view.grid, &player_pose);
     view.map.draw_pit_box(&mut view.grid, &current.player);
-    view.draw_qualifying_hud(current);
-    let footer = view.grid.rows().saturating_sub(1);
-    let hints = view.hints.clone();
-    view.grid.put_str(1, footer, &hints, INK_DIM, false);
+    view.draw_session_hud(&current.player, None, Some(current), WIDE_ROWS);
+    view.draw_footer();
     match state {
         PauseState::Running => {}
         PauseState::Paused => {
@@ -1214,6 +1220,12 @@ fn draw_qualifying_textmode(
     let mut out = io::stdout().lock();
     out.write_all(view.output.as_bytes())?;
     out.flush()
+}
+
+/// True while the car waits on the grid for a launch by hand, with the brake
+/// key as the clutch.
+pub(crate) fn manual_launch(preset: Preset, race: &RaceSnapshot) -> bool {
+    preset == Preset::Advanced && !race.phase.is_racing() && !race.phase.is_finished()
 }
 
 /// Interpolates one AI car pose between two race snapshots.
@@ -1271,15 +1283,11 @@ fn draw_textmode(
     let player_pose = interpolate_pose(&prev.player, &current.player, alpha);
     view.map.draw_car(&mut view.grid, &player_pose);
     view.map.draw_pit_box(&mut view.grid, &current.player);
-    if current.phase.is_racing() {
-        view.draw_race_hud(current);
-    } else {
-        view.draw_start_hud(current);
+    view.draw_session_hud(&current.player, Some(current), None, WIDE_ROWS);
+    if !current.phase.is_racing() {
         view.draw_start_banner(current);
     }
-    let footer = view.grid.rows().saturating_sub(1);
-    let hints = view.hints.clone();
-    view.grid.put_str(1, footer, &hints, INK_DIM, false);
+    view.draw_footer();
     if leave_dialog {
         let lines = [
             "No pause in a live race.".to_string(),
@@ -2540,7 +2548,8 @@ fn show_results(
     draw_results_frame(screen, profile, colour, cols, rows)
         .map_err(|err| format!("terminal error: {err}"))?;
     loop {
-        let event = event::read().map_err(|err| format!("terminal error: {err}"))?;
+        let event =
+            crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))?;
         match event {
             Event::Resize(new_cols, new_rows) => {
                 if new_cols > 0 && new_rows > 0 {

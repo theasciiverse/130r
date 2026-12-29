@@ -146,7 +146,7 @@ fn drive_ui(options: &DriveOptions) -> io::Result<(InputLog, DriveSnapshot)> {
         let mut quit = false;
 
         while event::poll(Duration::ZERO)? {
-            match event::read()? {
+            match crate::debug_log::read_event()? {
                 Event::Key(key) => {
                     if handle_key(&key, options.preset, &mut held, &mut pending_edges) {
                         quit = true;
@@ -217,7 +217,7 @@ fn handle_key(
         KeyRole::Quit => return key.kind != KeyEventKind::Release,
         KeyRole::Hold(bit) => {
             if key.kind == KeyEventKind::Release {
-                held.release(bit);
+                held.key_up(bit, now);
             } else {
                 held.press(bit, now);
             }

@@ -128,6 +128,7 @@ impl TerminalSession {
     fn command() -> CommandBuilder {
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_130r"));
         command.env("130R_NO_AUDIO", "1");
+        command.env("130R_CELLS", "0");
         // PTY tests never wait on launch splash timing unless they test it.
         command.env("130R_SKIP_SPLASH", "1");
         command
@@ -364,8 +365,10 @@ fn quitting_puts_the_terminal_back_into_cooked_mode() {
     command.arg(r#""$1"; status=$?; stty -a; exit $status"#);
     command.arg("sh");
     command.arg(env!("CARGO_BIN_EXE_130r"));
-    command.env("130R_CONFIG_DIR", dir.path());
-    command.env("130R_NO_AUDIO", "1");
+    // A shell may drop names that start with a digit.
+    command.env("R130_CONFIG_DIR", dir.path());
+    command.env("R130_NO_AUDIO", "1");
+    command.env("R130_CELLS", "0");
     let mut session = TerminalSession::spawn_command(command);
 
     session.wait_for_screen(TITLE);
@@ -2711,8 +2714,8 @@ fn quick_race_arrow_driving_keeps_start_guidance_and_hints_on_arrows() {
         &[
             "130R | Monza | Quick Race | Beginner | Pro | Yash (Asterion Motorsport)",
             "PRE-START",
-            "Hold ↑ throttle",
-            "launch assist holds the car",
+            "Press ↑ throttle, it stays on",
+            "launch assist releases the car",
             "↑ throttle",
             "↓ brake",
             "←/→ steer",
@@ -2722,7 +2725,7 @@ fn quick_race_arrow_driving_keeps_start_guidance_and_hints_on_arrows() {
         ],
     );
     let start = session.screen();
-    for absent in ["Hold W throttle", "W throttle", "A/D steer"] {
+    for absent in ["Press W throttle", "W throttle", "A/D steer"] {
         assert!(
             !start.contains(absent),
             "Arrows Quick Race start must not show {absent:?}:\n{start}"
@@ -3108,8 +3111,8 @@ fn quick_race_beginner_textmode_shows_lights_race_hud_and_results() {
             "START",
             "LIGHTS",
             "○ ○ ○ ○ ○",
-            "Hold W throttle",
-            "launch assist holds the car",
+            "Press W throttle, it stays on",
+            "launch assist releases the car",
         ],
     );
     // Esc pauses the race clock during the start sequence and resumes it.
@@ -3272,7 +3275,7 @@ fn bit_blocks(actions: &[engine::ActionState], bit: u32) -> Vec<(usize, usize)> 
 }
 
 #[test]
-fn plain_terminal_expires_a_held_key_after_the_250_ms_timeout_while_steering_repeats() {
+fn plain_terminal_keeps_the_throttle_until_the_brake_and_expires_steering() {
     let dir = TempDir::new("held-keys-plain");
     seed_profile(dir.path(), "Yash");
     let log = dir.path().join("session.bin");
@@ -3289,25 +3292,28 @@ fn plain_terminal_expires_a_held_key_after_the_250_ms_timeout_while_steering_rep
     enter_monza_session(&mut session);
 
     // Press W once (no W repeats): on a terminal without key-release reporting
-    // the throttle falls back to expiring 250 ms after the last W event.
+    // the throttle stays on, because the terminal repeats only the last key.
     session.send(b"w");
     session.wait_until("throttle bar filled after W press", |screen| {
         throttle_bar_filled(screen)
     });
-    // Now hold A by repeating its plain key press for 600 ms while W stays
-    // physically held but never repeats.
+    // Now hold A by repeating its plain key press for 600 ms.
     session.send(b"a");
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(600) {
         session.pump_for(Duration::from_millis(25));
         session.send(b"a");
     }
-    session.wait_until("throttle bar empty after the 250 ms timeout", |screen| {
+    session.pump_for(Duration::from_millis(600));
+    assert!(throttle_bar_filled(&session.screen()));
+    // The brake ends the throttle; a fresh W starts it again.
+    session.send(b"s");
+    session.wait_until("throttle bar empty after S", |screen| {
         !throttle_bar_filled(screen)
     });
-    // A fresh W repeat reactivates throttle; the fallback still works.
+    session.pump_for(Duration::from_millis(400));
     session.send(b"w");
-    session.wait_until("throttle bar filled after W repeat", |screen| {
+    session.wait_until("throttle bar filled after the second W", |screen| {
         throttle_bar_filled(screen)
     });
     session.send(&[0x03]);
@@ -3319,25 +3325,16 @@ fn plain_terminal_expires_a_held_key_after_the_250_ms_timeout_while_steering_rep
     let saved = engine::InputLog::load(&log).expect("load the session log");
     assert_eq!(saved.preset, engine::Preset::Advanced);
     let throttle = bit_blocks(&saved.actions, engine::ActionState::THROTTLE);
-    assert!(
-        throttle.len() >= 2,
-        "two separate W presses should make two throttle blocks, got {throttle:?}"
+    assert_eq!(
+        throttle.len(),
+        2,
+        "one throttle block up to S and one from the second W, got {throttle:?}"
     );
-    let first = throttle[0];
-    let first_ticks = first.1 - first.0 + 1;
-    // The generous upper bound covers scheduler stalls on loaded CI runners;
-    // a stuck key lasts far longer than the 600 ms steering hold below.
+    let first_ticks = throttle[0].1 - throttle[0].0 + 1;
     assert!(
-        (60..=250).contains(&first_ticks),
-        "without W repeats the throttle should expire about 250 ms after the press, lasted {first_ticks} ticks"
+        first_ticks >= 500,
+        "the throttle should stay on while A repeats, lasted {first_ticks} ticks"
     );
-    for (start, end) in &throttle {
-        let ticks = end - start + 1;
-        assert!(
-            ticks <= 250,
-            "a plain terminal must expire a held key after 250 ms, block lasted {ticks} ticks"
-        );
-    }
     let steer = bit_blocks(&saved.actions, engine::ActionState::STEER_LEFT);
     assert_eq!(
         steer.len(),

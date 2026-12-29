@@ -85,9 +85,7 @@ impl ShowroomLayout {
 
 /// True when the chosen display path for `display_override` is the 3D view.
 pub fn wants_hero(capability: &Capability, display_override: DisplayOverride) -> bool {
-    // Choosing the display also decides whether it is drawn in block characters.
-    let three_d = caps::chosen_display(capability, display_override) == DisplayPath::ThreeDView;
-    three_d && !crate::cells::enabled()
+    caps::chosen_display(capability, display_override) == DisplayPath::ThreeDView
 }
 
 /// Why a showroom frame could not be presented.
@@ -131,7 +129,7 @@ impl Showroom {
         // Test seam (debug builds only): lets a PTY test check the renderer
         // failure fallback without breaking the GPU.
         #[cfg(debug_assertions)]
-        if std::env::var_os("130R_SHOWROOM_NO_GPU").is_some() {
+        if engine::profile::env_setting("130R_SHOWROOM_NO_GPU").is_some() {
             return Err("renderer failed: 130R_SHOWROOM_NO_GPU test hook".to_string());
         }
         let studio = scene::studio_mesh();

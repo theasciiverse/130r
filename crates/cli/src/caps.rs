@@ -43,7 +43,13 @@ impl EnvHints {
     /// Reads the hints from the process environment.
     pub fn from_env() -> Self {
         Self::from_lookup_with_stdin(
-            |key| std::env::var(key).ok(),
+            |key| {
+                std::env::var(key).ok().or_else(|| {
+                    // Every Windows console since 2017 shows 24-bit colour, but
+                    // none of them says so.
+                    (cfg!(windows) && key == "COLORTERM").then(|| "truecolor".to_string())
+                })
+            },
             std::io::IsTerminal::is_terminal(&io::stdout()),
             std::io::IsTerminal::is_terminal(&io::stdin()),
         )
@@ -97,8 +103,12 @@ pub struct EnvVerdict {
     /// True when the active probe is skipped because the version is too old.
     pub needs_newer_ghostty: bool,
     pub truecolour: bool,
+    /// True when the terminal shows at least the 256-colour palette.
+    pub many_colours: bool,
     pub tmux: bool,
     pub remote: bool,
+    /// True when the output is a terminal at all.
+    pub is_terminal: bool,
 }
 
 /// Compares a dotted version string against `(1, 4, 0)`-style triples.
@@ -195,8 +205,10 @@ pub fn classify_env(hints: &EnvHints) -> EnvVerdict {
         graphics_candidate,
         needs_newer_ghostty,
         truecolour,
+        many_colours: truecolour || term_lower.contains("256color"),
         tmux,
         remote,
+        is_terminal: hints.stdout_is_tty,
     }
 }
 
@@ -247,41 +259,62 @@ impl Capability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayPath {
     ThreeDView,
-    Textmode { truecolour: bool },
+    /// The 3D view drawn in block characters.
+    Blocks,
+    Textmode {
+        truecolour: bool,
+    },
 }
 
 impl DisplayPath {
     pub fn label(self) -> &'static str {
         match self {
             DisplayPath::ThreeDView => "3D view",
+            DisplayPath::Blocks => "3D view in blocks",
             DisplayPath::Textmode { truecolour: true } => "Textmode (truecolour)",
             DisplayPath::Textmode { truecolour: false } => "Textmode (256-colour)",
         }
     }
 }
 
-/// Picks the display path: 3D view when the terminal is capable and the
-/// player has not forced Textmode; Textmode otherwise. Forcing 3D view on a
-/// terminal that cannot show it falls back to Textmode automatically.
+/// What `130R_CELLS` says about block characters: `0` never, anything else
+/// always; not set, the terminal and the settings decide.
+fn blocks_from_env() -> Option<bool> {
+    engine::profile::env_text("130R_CELLS").map(|value| value.trim() != "0")
+}
+
+/// Picks the display path from the terminal's capabilities, the player's
+/// Display setting and `130R_CELLS`.
 pub fn chosen_display(capability: &Capability, display_override: DisplayOverride) -> DisplayPath {
-    match display_override {
-        DisplayOverride::Textmode => DisplayPath::Textmode {
-            truecolour: capability.env.truecolour,
-        },
-        DisplayOverride::Auto | DisplayOverride::ThreeD => {
-            let pictures = capability.has_3d_view();
-            let blocks = crate::cells::choose(
-                pictures,
-                capability.env.truecolour && std::io::IsTerminal::is_terminal(&io::stdout()),
-            );
-            if pictures || blocks {
-                DisplayPath::ThreeDView
-            } else {
-                DisplayPath::Textmode {
-                    truecolour: capability.env.truecolour,
-                }
-            }
-        }
+    display_for(capability, display_override, blocks_from_env())
+}
+
+/// The 3D view as pictures where the terminal shows them, in block characters
+/// where it shows at least 256 colours, and Textmode everywhere else. Forcing
+/// pictures on a terminal without them picks like Auto; forcing blocks works
+/// in every terminal.
+fn display_for(
+    capability: &Capability,
+    display_override: DisplayOverride,
+    env_blocks: Option<bool>,
+) -> DisplayPath {
+    let textmode = DisplayPath::Textmode {
+        truecolour: capability.env.truecolour,
+    };
+    if display_override == DisplayOverride::Textmode {
+        return textmode;
+    }
+    let pictures = capability.has_3d_view();
+    let blocks = env_blocks.unwrap_or(
+        display_override == DisplayOverride::Blocks
+            || (!pictures && capability.env.many_colours && capability.env.is_terminal),
+    );
+    if blocks {
+        DisplayPath::Blocks
+    } else if pictures {
+        DisplayPath::ThreeDView
+    } else {
+        textmode
     }
 }
 
@@ -325,6 +358,14 @@ pub fn detect_graphics(hints: &EnvHints, active_probe: bool) -> Capability {
 pub fn detect(hints: &EnvHints, active_probe: bool) -> Capability {
     let env = classify_env(hints);
     let graphics_probe = graphics_probe_for(&env, active_probe);
+    // Windows consoles report key releases without being asked.
+    if cfg!(windows) {
+        return Capability {
+            env,
+            graphics_probe,
+            key_release_probe: Some(true),
+        };
+    }
     // The keyboard probe is independent of the display path: Textmode players
     // on release-reporting terminals also get release-aware held keys. It runs
     // once per session with a short timeout so silent terminals do not stall.
@@ -440,7 +481,7 @@ fn exchange(_query: &[u8], _timeout: Duration, _done: impl Fn(&[u8]) -> bool) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        Capability, DisplayPath, EnvHints, EnvVerdict, TerminalFamily, chosen_display, classify_env,
+        Capability, DisplayPath, EnvHints, EnvVerdict, TerminalFamily, classify_env, display_for,
     };
     use engine::profile::DisplayOverride;
 
@@ -592,8 +633,12 @@ mod tests {
         }
     }
 
+    fn chosen(capability: &Capability, display_override: DisplayOverride) -> DisplayPath {
+        display_for(capability, display_override, None)
+    }
+
     #[test]
-    fn chosen_display_uses_3d_view_only_after_a_successful_probe() {
+    fn pictures_need_a_successful_probe_and_blocks_take_their_place() {
         let env = classify_env(&hints(
             &[
                 ("TERM_PROGRAM", "ghostty"),
@@ -601,46 +646,77 @@ mod tests {
             ],
             true,
         ));
+        let probed = |answer| capability(env.clone(), answer);
         assert_eq!(
-            chosen_display(&capability(env.clone(), Some(true)), DisplayOverride::Auto),
+            chosen(&probed(Some(true)), DisplayOverride::Auto),
             DisplayPath::ThreeDView
         );
+        for answer in [Some(false), None] {
+            for choice in [DisplayOverride::Auto, DisplayOverride::ThreeD] {
+                assert_eq!(
+                    chosen(&probed(answer), choice),
+                    DisplayPath::Blocks,
+                    "a truecolour terminal without pictures shows blocks"
+                );
+            }
+        }
         assert_eq!(
-            chosen_display(&capability(env.clone(), Some(false)), DisplayOverride::Auto),
-            DisplayPath::Textmode { truecolour: true },
-            "a failed probe falls back to Textmode automatically"
+            chosen(&probed(Some(true)), DisplayOverride::Blocks),
+            DisplayPath::Blocks,
+            "blocks can be chosen where pictures work"
         );
         assert_eq!(
-            chosen_display(&capability(env.clone(), None), DisplayOverride::Auto),
-            DisplayPath::Textmode { truecolour: true },
-            "no probe means no 3D view"
-        );
-        assert_eq!(
-            chosen_display(
-                &capability(env.clone(), Some(true)),
-                DisplayOverride::Textmode
-            ),
+            chosen(&probed(Some(true)), DisplayOverride::Textmode),
             DisplayPath::Textmode { truecolour: true },
             "forcing Textmode wins over a capable terminal"
-        );
-        assert_eq!(
-            chosen_display(&capability(env, Some(false)), DisplayOverride::ThreeD),
-            DisplayPath::Textmode { truecolour: true },
-            "forcing 3D view on an incapable terminal falls back to Textmode"
         );
     }
 
     #[test]
-    fn textmode_256_colour_is_chosen_when_truecolour_is_missing() {
-        let env = classify_env(&hints(&[("TERM", "xterm-256color")], true));
+    fn blocks_need_256_colours_and_textmode_none() {
+        let apple = classify_env(&hints(&[("TERM", "xterm-256color")], true));
         assert_eq!(
-            chosen_display(&capability(env, None), DisplayOverride::Auto),
+            chosen(&capability(apple, None), DisplayOverride::Auto),
+            DisplayPath::Blocks
+        );
+        let env = classify_env(&hints(&[("TERM", "linux")], true));
+        let plain = capability(env, None);
+        assert_eq!(
+            chosen(&plain, DisplayOverride::Auto),
             DisplayPath::Textmode { truecolour: false }
         );
+        assert_eq!(chosen(&plain, DisplayOverride::Blocks), DisplayPath::Blocks);
         assert_eq!(DisplayPath::ThreeDView.label(), "3D view");
         assert_eq!(
             DisplayPath::Textmode { truecolour: false }.label(),
             "Textmode (256-colour)"
+        );
+    }
+
+    #[test]
+    fn the_environment_setting_wins_over_the_terminal_but_not_over_textmode() {
+        let env = classify_env(&hints(&[("COLORTERM", "truecolor")], true));
+        let plain = capability(env, None);
+        assert_eq!(
+            display_for(&plain, DisplayOverride::Auto, Some(false)),
+            DisplayPath::Textmode { truecolour: true }
+        );
+        assert_eq!(
+            display_for(&plain, DisplayOverride::Auto, Some(true)),
+            DisplayPath::Blocks
+        );
+        assert_eq!(
+            display_for(&plain, DisplayOverride::Textmode, Some(true)),
+            DisplayPath::Textmode { truecolour: true }
+        );
+    }
+
+    #[test]
+    fn output_that_is_no_terminal_never_gets_blocks() {
+        let env = classify_env(&hints(&[("COLORTERM", "truecolor")], false));
+        assert_eq!(
+            chosen(&capability(env, None), DisplayOverride::Auto),
+            DisplayPath::Textmode { truecolour: true }
         );
     }
 }

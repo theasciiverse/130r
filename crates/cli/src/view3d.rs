@@ -3,10 +3,11 @@
 //! around the image. The simulation is the same fixed 500 Hz session as
 //! Textmode; cameras, wheels spin, aero flaps and HUD state never feed back.
 
-use std::env;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use engine::AeroMode;
 use engine::car::WeatherPreset;
 use engine::input::{Action, ActionState, Bindings};
 use engine::log::{InputLog, TrackId};
-use engine::profile::{ResolutionTier, Settings};
+use engine::profile::{DisplayOverride, ResolutionTier, Settings};
 use engine::qualifying::{
     QualifyingPhase, QualifyingResult, QualifyingSession, QualifyingSnapshot,
 };
@@ -29,7 +30,8 @@ use engine::teams::team_name;
 use engine::track::TrackGeometry;
 
 use crate::audio_out::AudioSession;
-use crate::caps::Capability;
+use crate::caps::{self, Capability, DisplayPath};
+use crate::cells::{self, CellPainter};
 use crate::keyboard::{HeldKeys, HoldLatch, HoldMode};
 use crate::kitty::{self, FrameSize, Medium};
 use crate::presenter::{self, Presenter, PresenterConfig};
@@ -48,13 +50,22 @@ use crate::render::scenery::{
 };
 use crate::render::{FrameParams, Instance, PitHighlight, Renderer, weather_look};
 use crate::session_ui::{self, PauseState, RecordKeeper, SessionOutcome, View};
-use crate::textmode::{INK_ACCENT, INK_DIM};
+use crate::textmode::{ColourMode, INK_ACCENT, INK_DIM};
 use crate::tier::{self, AdaptiveResolution};
 
 /// HUD text rows reserved above the image.
 pub const TOP_ROWS: usize = 5;
 /// Status and hint rows reserved below the image.
 pub const BOTTOM_ROWS: usize = 2;
+/// HUD rows above the block view on narrow terminals: the most useful fields.
+const COMPACT_TOP_ROWS: usize = 4;
+/// Terminals with at least this many rows keep the camera status row under the
+/// block view; lower ones give it to the picture.
+const STATUS_MIN_ROWS: usize = 28;
+/// Widest and narrowest block view, as width divided by height. In between it
+/// fills the terminal and the camera takes in as much as fits.
+const WIDEST_BLOCKS: f64 = 2.6;
+const NARROWEST_BLOCKS: f64 = 1.3;
 /// Smallest terminal that still fits the HUD and a usable image.
 pub const MIN_COLS: usize = 60;
 pub const MIN_ROWS: usize = 16;
@@ -70,6 +81,25 @@ const CELLS_HIGH: usize = 9;
 const SUN_DIRECTION: Vec3 = Vec3::new(0.46, 0.72, -0.52);
 /// Sleep until this close to the deadline, then spin (macOS sleep overshoots 1-3 ms).
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+
+/// Without a graphics card the processor draws; a picture that takes longer
+/// than this is too slow to drive by.
+const SLOWEST_PICTURE: Duration = Duration::from_millis(50);
+
+/// Why the last 3D view fell back to Textmode.
+static FALLBACK_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+fn fall_back(reason: &str) {
+    crate::debug_log::log(&format!("3D view: {reason}; falling back to Textmode"));
+    if let Ok(mut slot) = FALLBACK_REASON.lock() {
+        *slot = Some(format!("No 3D view: {reason}."));
+    }
+}
+
+/// One line that says why the 3D view fell back to Textmode, once.
+pub(crate) fn take_fallback_reason() -> Option<String> {
+    FALLBACK_REASON.lock().ok()?.take()
+}
 
 /// How the 3D view attempt ended.
 pub enum View3dOutcome {
@@ -209,6 +239,9 @@ pub struct Layout {
     pub img_row0: usize,
     pub img_cols: u32,
     pub img_rows: u32,
+    /// HUD rows above and status rows below the image.
+    pub top: usize,
+    pub bottom: usize,
 }
 
 impl Layout {
@@ -230,15 +263,90 @@ impl Layout {
             img_row0: TOP_ROWS + (available_rows - img_rows) / 2,
             img_cols: img_cols as u32,
             img_rows: img_rows as u32,
+            top: TOP_ROWS,
+            bottom: BOTTOM_ROWS,
         })
     }
 
+    /// The block view: as wide as the terminal, between fewer HUD rows on
+    /// small ones and `bottom` rows below.
+    pub fn blocks(cols: usize, rows: usize, bottom: usize) -> Option<Self> {
+        if cols < MIN_COLS || rows < MIN_ROWS {
+            return None;
+        }
+        let top = if cols < crate::hud_fit::FULL_COLS {
+            COMPACT_TOP_ROWS
+        } else {
+            TOP_ROWS
+        };
+        let available = rows - top - bottom;
+        // A cell is about twice as tall as it is wide.
+        let img_rows = available.min((cols as f64 / 2.0 / NARROWEST_BLOCKS) as usize);
+        let img_cols = cols.min((img_rows as f64 * 2.0 * WIDEST_BLOCKS) as usize);
+        Some(Self {
+            cols,
+            rows,
+            img_col0: (cols - img_cols) / 2,
+            img_row0: top + (available - img_rows) / 2,
+            img_cols: img_cols as u32,
+            img_rows: img_rows as u32,
+            top,
+            bottom,
+        })
+    }
+
+    /// Width divided by height of the image as the terminal shows it.
+    fn aspect(&self) -> f32 {
+        self.img_cols as f32 / (self.img_rows * 2) as f32
+    }
+
     pub fn top_rows(&self) -> Vec<usize> {
-        (0..TOP_ROWS).collect()
+        (0..self.top).collect()
     }
 
     pub fn bottom_rows(&self) -> Vec<usize> {
-        (self.rows - BOTTOM_ROWS..self.rows).collect()
+        (self.rows - self.bottom..self.rows).collect()
+    }
+}
+
+/// How this session draws: which layout and how many pixels.
+#[derive(Debug, Clone, Copy)]
+struct Drawing {
+    blocks: bool,
+    /// Rows below the block view on low terminals.
+    low_bottom: usize,
+    /// A software renderer gets fewer pixels.
+    coarse: bool,
+}
+
+impl Drawing {
+    fn layout(self, cols: usize, rows: usize) -> Option<Layout> {
+        if !self.blocks {
+            return Layout::compute(cols, rows);
+        }
+        let bottom = if rows < STATUS_MIN_ROWS {
+            self.low_bottom
+        } else {
+            BOTTOM_ROWS
+        };
+        Layout::blocks(cols, rows, bottom)
+    }
+
+    /// Picture size, given the resolution tier that pictures use.
+    fn dims(self, layout: &Layout, tier: ResolutionTier) -> (u32, u32) {
+        if self.blocks {
+            cells::picture_dims(layout, self.coarse)
+        } else {
+            tier::dims(tier)
+        }
+    }
+
+    fn aspect(self, layout: &Layout, dims: (u32, u32)) -> f32 {
+        if self.blocks {
+            layout.aspect()
+        } else {
+            dims.0 as f32 / dims.1 as f32
+        }
     }
 }
 
@@ -264,17 +372,14 @@ impl Drop for ImageGuard {
 }
 
 fn env_u64(name: &str) -> Option<u64> {
-    env::var(name)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
+    engine::profile::env_text(name).and_then(|value| value.trim().parse::<u64>().ok())
 }
 
 /// Presenter configuration: forced medium from `130R_TRANSPORT`, inline zlib
 /// for remote/tmux, otherwise local shared memory → temp file → inline zlib.
 pub fn presenter_config(capability: &Capability) -> PresenterConfig {
     let tmux = capability.env.tmux;
-    if let Some(forced) = env::var("130R_TRANSPORT")
-        .ok()
+    if let Some(forced) = engine::profile::env_text("130R_TRANSPORT")
         .and_then(|value| presenter::parse_transport_override(&value))
     {
         return PresenterConfig::forced(forced, tmux);
@@ -319,7 +424,11 @@ pub fn run(
             run.outcome,
             run.log.expect("a Time Trial run produces an input log"),
         ),
-        Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
+        Ok(None) => View3dOutcome::FallbackToTextmode,
+        Err(err) => {
+            fall_back(&err);
+            View3dOutcome::FallbackToTextmode
+        }
     }
 }
 
@@ -365,7 +474,11 @@ pub fn run_race(
         Instant::now(),
     ) {
         Ok(Some(run)) => View3dOutcome::RaceFinished(run.outcome, run.race_snapshot.map(Box::new)),
-        Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
+        Ok(None) => View3dOutcome::FallbackToTextmode,
+        Err(err) => {
+            fall_back(&err);
+            View3dOutcome::FallbackToTextmode
+        }
     }
 }
 
@@ -407,7 +520,11 @@ pub(crate) fn run_race_live(
         epoch,
     ) {
         Ok(Some(run)) => View3dOutcome::RaceFinished(run.outcome, run.race_snapshot.map(Box::new)),
-        Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
+        Ok(None) => View3dOutcome::FallbackToTextmode,
+        Err(err) => {
+            fall_back(&err);
+            View3dOutcome::FallbackToTextmode
+        }
     }
 }
 
@@ -448,7 +565,11 @@ pub fn run_qualifying(
         Ok(Some(run)) => {
             View3dOutcome::QualifyingFinished(run.outcome, run.qualifying_snapshot.map(Box::new))
         }
-        Ok(None) | Err(_) => View3dOutcome::FallbackToTextmode,
+        Ok(None) => View3dOutcome::FallbackToTextmode,
+        Err(err) => {
+            fall_back(&err);
+            View3dOutcome::FallbackToTextmode
+        }
     }
 }
 
@@ -468,10 +589,22 @@ fn run_inner(
     race_source: Option<&mut RaceSource>,
     epoch: Instant,
 ) -> Result<Option<ViewRun>, String> {
+    let blocks = caps::chosen_display(capability, settings.display_override) == DisplayPath::Blocks;
+    cells::set_active(blocks);
+    let mut drawing = Drawing {
+        blocks,
+        low_bottom: if mode.preset() == engine::Preset::Advanced {
+            // The MFD needs two rows.
+            BOTTOM_ROWS
+        } else {
+            1
+        },
+        coarse: false,
+    };
     // A freshly opened terminal window can report a zero size for a few
     // milliseconds; wait briefly for a usable size before giving up.
-    let Some(mut layout) = wait_for_layout(Duration::from_millis(600)) else {
-        crate::debug_log::log("3D view: terminal too small; falling back to Textmode");
+    let Some(mut layout) = wait_for_layout(drawing, Duration::from_millis(600)) else {
+        fall_back("it needs a terminal of 60x16 or more");
         return Ok(None);
     };
     {
@@ -488,13 +621,39 @@ fn run_inner(
     }
     let car_mesh = CarMesh::build();
     crate::debug_log::log("3D view: scenery built; creating renderer");
-    let initial_dims = tier::dims(start_tier(settings));
-    let Ok(mut renderer) = Renderer::new(initial_dims.0, initial_dims.1, &world, &car_mesh) else {
-        crate::debug_log::log("3D view: no GPU renderer; falling back to Textmode");
-        return Ok(None);
+    let dims = drawing.dims(&layout, settings.resolution_tier);
+    let mut renderer = match Renderer::new(dims.0, dims.1, &world, &car_mesh) {
+        Ok(renderer) => renderer,
+        Err(err) => {
+            crate::debug_log::log(&format!("3D view: {err}"));
+            fall_back("it needs a graphics card with Vulkan, Metal or DirectX 12");
+            return Ok(None);
+        }
     };
+    if renderer.is_software() {
+        crate::debug_log::log(&format!(
+            "3D view: software renderer {}",
+            renderer.adapter_name()
+        ));
+        drawing.coarse = true;
+        let dims = drawing.dims(&layout, ResolutionTier::R360);
+        renderer.resize(dims.0, dims.1);
+        if settings.display_override == DisplayOverride::Auto {
+            let time = picture_time(&mut renderer, track, &car_mesh, layout.aspect())?;
+            crate::debug_log::log(&format!("3D view: {} ms a picture", time.as_millis()));
+            if time > SLOWEST_PICTURE {
+                fall_back(&format!(
+                    "no graphics card, and the processor needs {} ms a picture",
+                    time.as_millis()
+                ));
+                return Ok(None);
+            }
+        }
+    }
     let _image_guard = ImageGuard;
     let mut presenter = Presenter::new(presenter_config(capability));
+    let painter =
+        blocks.then(|| CellPainter::new(ColourMode::from_truecolour(capability.env.truecolour)));
 
     let keyboard = crate::keyboard::KeyboardEnhancement::enable();
     let hold_mode = HoldMode::from_release_reporting(capability.reports_key_release());
@@ -509,6 +668,8 @@ fn run_inner(
         &car_mesh,
         &mut renderer,
         &mut presenter,
+        drawing,
+        painter,
         &mut layout,
         record,
         race_source,
@@ -518,21 +679,50 @@ fn run_inner(
     result
 }
 
-/// The picture size to start with; block characters need no more than the smallest.
-fn start_tier(settings: &Settings) -> ResolutionTier {
-    if crate::cells::enabled() {
-        ResolutionTier::R360
-    } else {
-        settings.resolution_tier
+/// How long one picture from the start line takes: the best of three, the
+/// first of which also builds the renderer's pipelines.
+fn picture_time(
+    renderer: &mut Renderer,
+    track: &TrackGeometry,
+    car_mesh: &CarMesh,
+    aspect: f32,
+) -> Result<Duration, String> {
+    let session = Session::new(track.clone(), SessionConfig::default());
+    let snapshot = session.snapshot();
+    let mut instances = Vec::new();
+    build_solo_instances(
+        track,
+        &snapshot,
+        &snapshot,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0,
+        &mut instances,
+        car_mesh,
+    );
+    let pose = car_pose(track, &snapshot);
+    let camera = CameraRig::new(engine::profile::Camera::Chase).pose_now(&pose, 0.0, aspect);
+    let weather = snapshot.weather;
+    let params = frame_params(&camera, &instances, 1, pose.position, 0.0, weather, None, 0);
+    let mut pixels = Vec::new();
+    let mut best = Duration::MAX;
+    for _ in 0..3 {
+        let started = Instant::now();
+        renderer.render_sync(&params, &mut pixels)?;
+        best = best.min(started.elapsed());
     }
+    Ok(best)
 }
 
 /// Polls the terminal size until it fits the 3D view layout or `timeout` ends.
-fn wait_for_layout(timeout: Duration) -> Option<Layout> {
+fn wait_for_layout(drawing: Drawing, timeout: Duration) -> Option<Layout> {
     let deadline = Instant::now() + timeout;
     loop {
         let (cols, rows) = terminal::size().unwrap_or((0, 0));
-        if let Some(layout) = Layout::compute(cols as usize, rows as usize) {
+        if let Some(layout) = drawing.layout(cols as usize, rows as usize) {
             return Some(layout);
         }
         if Instant::now() >= deadline {
@@ -557,6 +747,8 @@ fn run_loop(
     car_mesh: &CarMesh,
     renderer: &mut Renderer,
     presenter: &mut Presenter,
+    drawing: Drawing,
+    mut painter: Option<CellPainter>,
     layout: &mut Layout,
     record: &mut Option<RecordKeeper<'_>>,
     mut race_source: Option<&mut RaceSource>,
@@ -701,13 +893,10 @@ fn run_loop(
             ));
         }
     }
-    if live {
-        view.hints = session_ui::live_hints(input_keys, bindings);
-        if let Some(source) = race_source.as_deref() {
-            view.set_link_tag(source.link_tag());
-        }
+    view.set_driving(bindings, hold_mode, live);
+    if live && let Some(source) = race_source.as_deref() {
+        view.set_link_tag(source.link_tag());
     }
-    let hints = view.hints.clone();
     let mut top_rows = layout.top_rows();
     let mut bottom_rows = layout.bottom_rows();
     let mut top_prev: Option<String> = None;
@@ -715,10 +904,10 @@ fn run_loop(
     let mut top_out = String::with_capacity(layout.cols * 8);
     let mut bottom_out = String::with_capacity(layout.cols * 8);
 
-    let mut adaptive = AdaptiveResolution::new(start_tier(settings));
+    let mut adaptive = AdaptiveResolution::new(settings.resolution_tier);
     let start_tier = adaptive.tier();
-    let mut dims = tier::dims(start_tier);
-    let mut aspect = dims.0 as f32 / dims.1 as f32;
+    let mut dims = drawing.dims(layout, start_tier);
+    let mut aspect = drawing.aspect(layout, dims);
     let mut resize_to: Option<ResolutionTier> = None;
     let mut tier_changes = 0usize;
     let mut rig = CameraRig::new(settings.camera);
@@ -736,7 +925,8 @@ fn run_loop(
     let mut minimap = Minimap::new(track);
     let mut pending: Option<Pending> = None;
     let bench_frames = env_u64("130R_BENCH_FRAMES").filter(|&limit| limit > 0);
-    let stats_path: Option<PathBuf> = env::var_os("130R_FRAME_STATS").map(PathBuf::from);
+    let stats_path: Option<PathBuf> =
+        engine::profile::env_setting("130R_FRAME_STATS").map(PathBuf::from);
     let mut work_samples: Vec<f64> = Vec::new();
     let mut presented: u64;
 
@@ -797,7 +987,7 @@ fn run_loop(
             rig.mode(),
             rig.look_back(),
             bindings,
-            &hints,
+            drawing.blocks,
             layout,
             &top_rows,
             &bottom_rows,
@@ -820,6 +1010,7 @@ fn run_loop(
         present_slot(
             renderer,
             presenter,
+            painter.as_mut(),
             &mut pixels,
             &mut minimap,
             0,
@@ -836,9 +1027,7 @@ fn run_loop(
                 presenter.mark_established();
                 established = true;
             } else if !presenter.next_medium() {
-                crate::debug_log::log(
-                    "3D view: no frame medium accepted; falling back to Textmode",
-                );
+                fall_back("the terminal took none of the picture formats");
                 return Ok(None);
             }
         } else {
@@ -847,7 +1036,12 @@ fn run_loop(
     }
     presented = 1;
 
-    let period = Duration::from_nanos(1_000_000_000 / if crate::cells::enabled() { crate::cells::target_fps() } else { TARGET_FPS });
+    let fps = if drawing.blocks {
+        cells::target_fps()
+    } else {
+        TARGET_FPS
+    };
+    let period = Duration::from_nanos(1_000_000_000 / fps);
     let loop_started = Instant::now();
     let mut next_deadline = loop_started + period;
     let mut last_tick_time = loop_started;
@@ -857,7 +1051,7 @@ fn run_loop(
         let mut quit: Option<SessionOutcome> = None;
         let mut resized_to: Option<Layout> = None;
         while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
-            match event::read().map_err(|err| format!("terminal error: {err}"))? {
+            match crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))? {
                 Event::Key(key) => {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -935,8 +1129,14 @@ fn run_loop(
                 Event::Resize(new_cols, new_rows) if new_cols > 0 && new_rows > 0 => {
                     let (new_cols, new_rows) = (new_cols as usize, new_rows as usize);
                     view.resize(track, new_cols, new_rows);
-                    if let Some(new_layout) = Layout::compute(new_cols, new_rows) {
+                    if let Some(new_layout) = drawing.layout(new_cols, new_rows) {
                         resized_to = Some(new_layout);
+                    }
+                }
+                Event::FocusGained => {
+                    // Whatever took the focus may have drawn over the picture.
+                    if let Some(painter) = painter.as_mut() {
+                        painter.forget();
                     }
                 }
                 Event::FocusLost => {
@@ -970,7 +1170,7 @@ fn run_loop(
                 let mut sampler = || {
                     let actions = held.apply(Instant::now(), actions_pending);
                     actions_pending = ActionState::default();
-                    actions
+                    crate::bot::drive(track, &current, actions)
                 };
                 source.step(now, 0, &mut sampler);
                 if source.is_finished()
@@ -1015,7 +1215,7 @@ fn run_loop(
                 let mut sampler = || {
                     let actions = held.apply(Instant::now(), actions_pending);
                     actions_pending = ActionState::default();
-                    actions
+                    crate::bot::drive(track, &current, actions)
                 };
                 source.step(now, elapsed_ns, &mut sampler);
                 if let Some(frame) = source.frame(now, false) {
@@ -1120,6 +1320,7 @@ fn run_loop(
                 present_slot(
                     renderer,
                     presenter,
+                    painter.as_mut(),
                     &mut pixels,
                     &mut minimap,
                     old.slot,
@@ -1140,6 +1341,15 @@ fn run_loop(
                 .map_err(|err| format!("terminal error: {err}"))?;
             top_prev = None;
             bottom_prev = None;
+            if let Some(painter) = painter.as_mut() {
+                painter.forget();
+                let new_dims = drawing.dims(layout, start_tier);
+                if new_dims != dims {
+                    renderer.resize(new_dims.0, new_dims.1);
+                    dims = new_dims;
+                }
+                aspect = drawing.aspect(layout, dims);
+            }
         }
 
         // A resolution tier change: flush the pending frame, then resize.
@@ -1148,6 +1358,7 @@ fn run_loop(
                 present_slot(
                     renderer,
                     presenter,
+                    painter.as_mut(),
                     &mut pixels,
                     &mut minimap,
                     old.slot,
@@ -1262,6 +1473,10 @@ fn run_loop(
             );
         }
 
+        view.follow_keys(bindings, &held, live);
+        if let Some(race) = current_race.as_ref() {
+            held.set_grid(race_ui::manual_launch(mode.preset(), race));
+        }
         // HUD text in the rows above and below the image.
         if live && let Some(source) = race_source.as_deref() {
             view.set_link_tag(source.link_tag());
@@ -1285,7 +1500,7 @@ fn run_loop(
             rig.mode(),
             rig.look_back(),
             bindings,
-            &hints,
+            drawing.blocks,
             layout,
             &top_rows,
             &bottom_rows,
@@ -1320,6 +1535,7 @@ fn run_loop(
             present_slot(
                 renderer,
                 presenter,
+                painter.as_mut(),
                 &mut pixels,
                 &mut minimap,
                 old.slot,
@@ -1350,7 +1566,7 @@ fn run_loop(
         if stats_path.is_some() {
             work_samples.push(work_ms);
         }
-        if let Some(new_tier) = adaptive.record(work_ms).filter(|_| !crate::cells::enabled()) {
+        if let Some(new_tier) = adaptive.record(work_ms).filter(|_| !drawing.blocks) {
             tier_changes += 1;
             resize_to = Some(new_tier);
         }
@@ -1753,7 +1969,7 @@ fn compose_hud(
     camera: engine::profile::Camera,
     look_back: bool,
     bindings: &Bindings,
-    hints: &str,
+    blocks: bool,
     layout: &Layout,
     top_rows: &[usize],
     bottom_rows: &[usize],
@@ -1761,33 +1977,30 @@ fn compose_hud(
     bottom_out: &mut String,
 ) {
     view.grid.clear();
-    match (race, qualifying) {
-        (Some(race), _) if race.phase.is_racing() => view.draw_race_hud(race),
-        (Some(race), _) => view.draw_start_hud(race),
-        (None, Some(qualifying)) => view.draw_qualifying_hud(qualifying),
-        (None, None) => view.draw_hud(snapshot),
-    }
-    if !live_leave && snapshot.mfd.open && state == PauseState::Running && !look_back {
-        view.draw_mfd_status(snapshot, layout.rows - 2, layout.rows - 1);
+    view.draw_session_hud(snapshot, race, qualifying, layout.top);
+    let quiet = state == PauseState::Running && !live_leave;
+    let last = layout.rows - 1;
+    if quiet && snapshot.mfd.open && !look_back {
+        view.draw_mfd_status(snapshot, layout.rows - 2, last);
     } else {
+        let width = layout.cols.saturating_sub(1);
         let status = if live_leave {
             " Leave race? Y/N   Y leave race   N keep racing".to_string()
         } else {
-            session_ui::status_line(state, camera, look_back, bindings, view.keys)
+            session_ui::status_line(state, camera, look_back, bindings, view.keys, blocks, width)
         };
-        let status_ink = if state == PauseState::Running && !live_leave {
-            INK_DIM
-        } else {
-            INK_ACCENT
-        };
-        view.grid.put_str(
-            1,
-            layout.rows - 2,
-            &status,
-            status_ink,
-            state != PauseState::Running || live_leave,
-        );
-        view.grid.put_str(1, layout.rows - 1, hints, INK_DIM, false);
+        let ink = if quiet { INK_DIM } else { INK_ACCENT };
+        // With one row the hints give way to anything that needs an answer.
+        let status_row = layout.rows - layout.bottom;
+        let hint_too = layout.bottom > 1 || (quiet && !look_back);
+        if hint_too {
+            let hints = std::mem::take(&mut view.hints);
+            view.grid.put_str(1, last, &hints, INK_DIM, false);
+            view.hints = hints;
+        }
+        if layout.bottom > 1 || !hint_too {
+            view.grid.put_str(1, status_row, &status, ink, !quiet);
+        }
     }
     let colour = view.colour;
     view.grid.render_rows(colour, top_rows, top_out);
@@ -1833,6 +2046,7 @@ fn write_frame(
 fn present_slot(
     renderer: &mut Renderer,
     presenter: &mut Presenter,
+    painter: Option<&mut CellPainter>,
     pixels: &mut Vec<u8>,
     minimap: &mut Minimap<'_>,
     slot: usize,
@@ -1844,22 +2058,24 @@ fn present_slot(
 ) -> Result<(), String> {
     renderer.readback(slot, pixels)?;
     minimap.compose(pixels, dims.0, dims.1, markers);
-    let wire = if crate::cells::enabled() {
-        Ok(crate::cells::encode(pixels, dims, layout))
+    let sent = if let Some(painter) = painter {
+        Cow::Borrowed(painter.encode(pixels, dims, layout))
     } else {
-        presenter.encode(
-            pixels,
-            FrameSize {
-                width: dims.0,
-                height: dims.1,
-                cols: layout.img_cols,
-                rows: layout.img_rows,
-            },
-        )
-    }
-        .map_err(|err| format!("3D view frame encode failed: {err}"))?;
+        presenter
+            .encode(
+                pixels,
+                FrameSize {
+                    width: dims.0,
+                    height: dims.1,
+                    cols: layout.img_cols,
+                    rows: layout.img_rows,
+                },
+            )
+            .map(Cow::from)
+            .map_err(|err| format!("3D view frame encode failed: {err}"))?
+    };
     let mut out = io::stdout().lock();
-    write_frame(&mut out, layout, &wire, top, bottom)
+    write_frame(&mut out, layout, &sent, top, bottom)
         .map_err(|err| format!("terminal error: {err}"))
 }
 
@@ -1989,6 +2205,24 @@ mod tests {
         let wide = Layout::compute(200, 60).expect("large terminal fits");
         assert_eq!(wide.img_rows, 53);
         assert!(wide.img_cols <= 200);
+    }
+
+    #[test]
+    fn the_block_view_fills_small_terminals_in_the_right_proportions() {
+        let small = Layout::blocks(80, 24, 1).expect("80x24 fits");
+        assert_eq!((small.img_cols, small.img_rows), (80, 19));
+        assert_eq!((small.img_row0, small.img_col0), (4, 0));
+        assert_eq!(small.top_rows(), vec![0, 1, 2, 3]);
+        assert_eq!(small.bottom_rows(), vec![23]);
+        for (cols, rows) in [(60, 16), (100, 30), (120, 30), (90, 60), (240, 50)] {
+            let layout = Layout::blocks(cols, rows, 2).expect("fits");
+            assert!((1.2..=2.7).contains(&layout.aspect()), "{layout:?}");
+            assert!(layout.img_col0 + layout.img_cols as usize <= cols);
+            assert!(layout.img_row0 + layout.img_rows as usize <= rows - layout.bottom);
+            let (width, height) = crate::cells::picture_dims(&layout, false);
+            assert!((width as f32 / height as f32 - layout.aspect()).abs() < 0.01);
+        }
+        assert!(Layout::blocks(59, 24, 1).is_none());
     }
 
     #[test]

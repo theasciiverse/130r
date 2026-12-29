@@ -125,6 +125,7 @@ impl PtyTerminal {
         }
         // PTY tests never open a real audio device unless a test overrides this.
         command.env("130R_NO_AUDIO", "1");
+        command.env("130R_CELLS", "0");
         // PTY tests never wait on launch splash timing unless they test it.
         command.env("130R_SKIP_SPLASH", "1");
         for (key, value) in env {
@@ -1469,7 +1470,7 @@ fn doctor_reports_terminal_name_support_chosen_path_and_guidance_without_changin
         "Terminal: Ghostty 1.3.1",
         "3D view support: no",
         "Ghostty 1.4.0",
-        "brew upgrade --cask ghostty",
+        "https://ghostty.org/download",
         "Chosen display path: Textmode (truecolour)",
     ] {
         assert!(
@@ -1501,8 +1502,8 @@ fn doctor_reports_terminal_name_support_chosen_path_and_guidance_without_changin
         "Key-release support: auto-repeat fallback",
         "use a terminal that reports key releases, such as Ghostty 1.4+ or kitty",
         "Chosen display path: Textmode (256-colour)",
-        "brew install --cask ghostty",
-        "brew install --cask kitty",
+        "https://ghostty.org/download",
+        "https://sw.kovidgoyal.net/kitty/binary/",
     ] {
         assert!(
             screen.contains(needle),
@@ -1523,7 +1524,7 @@ fn doctor_reflects_a_forced_textmode_setting() {
     let (status, screen, _raw, _, _) = run_doctor(&["doctor"], &kitty_env(config), fake_kitty());
     assert_eq!(status.exit_code(), 0);
     assert!(
-        screen.contains("Chosen display path: Textmode (truecolour) — forced in Settings"),
+        screen.contains("Chosen display path: Textmode (truecolour): forced in Settings"),
         "{screen}"
     );
     assert!(screen.contains("nothing to install"), "{screen}");
@@ -1546,7 +1547,7 @@ fn doctor_in_a_pipe_is_read_only_and_reports_no_probe() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).expect("utf-8 doctor output");
     assert!(stdout.contains("Terminal: Ghostty 1.4.0"), "{stdout}");
-    assert!(stdout.contains("3D view support: no — not run"), "{stdout}");
+    assert!(stdout.contains("3D view support: no, not run"), "{stdout}");
     assert!(
         stdout.contains("Chosen display path: Textmode (truecolour)"),
         "{stdout}"
@@ -2952,6 +2953,7 @@ fn measured_probe_twenty_car_frame_budget() {
         ("130R_BENCH_FRAMES", frames.as_str()),
         ("130R_FRAME_STATS", stats_text.as_str()),
         ("130R_NO_AUDIO", "1"),
+        ("130R_CELLS", "0"),
     ];
     let mut session = PtyTerminal::spawn(&[], &env, fake_kitty(), 42, 130);
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -3818,9 +3820,11 @@ fn display_override_changes_in_settings_take_effect_on_return_to_the_menu() {
         session.send(b"\x1b[B");
     }
     session.wait_for_screen(&["> Display: Auto"]);
-    // Auto -> 3D view -> Textmode.
+    // Auto -> 3D view -> 3D blocks -> Textmode.
     session.send(b"\x1b[C");
     session.wait_for_screen(&["Display: 3D view", "Display set to 3D view."]);
+    session.send(b"\x1b[C");
+    session.wait_for_screen(&["Display: 3D blocks", "Display set to 3D blocks."]);
     session.send(b"\x1b[C");
     session.wait_for_screen(&["Display: Textmode", "Display set to Textmode."]);
     assert!(

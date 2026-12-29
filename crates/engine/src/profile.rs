@@ -179,14 +179,18 @@ pub enum DisplayOverride {
     Auto,
     #[serde(rename = "3d_view")]
     ThreeD,
+    /// The 3D view drawn in block characters, in any terminal.
+    #[serde(rename = "3d_blocks")]
+    Blocks,
     #[serde(rename = "textmode")]
     Textmode,
 }
 
 impl DisplayOverride {
-    pub const ALL: [DisplayOverride; 3] = [
+    pub const ALL: [DisplayOverride; 4] = [
         DisplayOverride::Auto,
         DisplayOverride::ThreeD,
+        DisplayOverride::Blocks,
         DisplayOverride::Textmode,
     ];
 
@@ -194,6 +198,7 @@ impl DisplayOverride {
         match self {
             DisplayOverride::Auto => "Auto",
             DisplayOverride::ThreeD => "3D view",
+            DisplayOverride::Blocks => "3D blocks",
             DisplayOverride::Textmode => "Textmode",
         }
     }
@@ -201,7 +206,8 @@ impl DisplayOverride {
     pub fn next(self) -> Self {
         match self {
             DisplayOverride::Auto => DisplayOverride::ThreeD,
-            DisplayOverride::ThreeD => DisplayOverride::Textmode,
+            DisplayOverride::ThreeD => DisplayOverride::Blocks,
+            DisplayOverride::Blocks => DisplayOverride::Textmode,
             DisplayOverride::Textmode => DisplayOverride::Auto,
         }
     }
@@ -317,15 +323,69 @@ pub fn profile_path(dir: &Path) -> PathBuf {
     dir.join(PROFILE_FILE_NAME)
 }
 
+/// Reads the environment setting `name` (`130R_...`). Shells cannot export
+/// names that start with a digit, so the same name starting with `R130_`
+/// works too; the original wins.
+pub fn env_setting(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).or_else(|| {
+        let rest = name.strip_prefix("130R_")?;
+        std::env::var_os(format!("R130_{rest}"))
+    })
+}
+
+/// [`env_setting`] as text; `None` when it is not valid Unicode.
+pub fn env_text(name: &str) -> Option<String> {
+    env_setting(name)?.into_string().ok()
+}
+
 /// The directory that holds the Player profile: `130R_CONFIG_DIR` when set
-/// (used by tests), otherwise the OS config directory plus `130r`.
+/// (used by tests), otherwise the state folder: `$XDG_STATE_HOME/130r`, by
+/// default `~/.local/state/130r`, and `%LOCALAPPDATA%\\130r` on Windows.
 pub fn default_config_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("130R_CONFIG_DIR")
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
+    chosen_config_dir().unwrap_or_else(|| platform_state_dir().join("130r"))
+}
+
+fn chosen_config_dir() -> Option<PathBuf> {
+    env_setting("130R_CONFIG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Copies the Player profile that versions before the state folder kept in the
+/// OS config directory, once: only while the state folder has none. The old
+/// file stays where it is.
+pub fn adopt_old_profile() -> io::Result<bool> {
+    if chosen_config_dir().is_some() {
+        return Ok(false);
     }
-    platform_config_dir().join("130r")
+    copy_profile(&platform_config_dir().join("130r"), &default_config_dir())
+}
+
+/// Copies the profile file from `old` to `new` unless `new` has one.
+pub fn copy_profile(old: &Path, new: &Path) -> io::Result<bool> {
+    let (from, to) = (profile_path(old), profile_path(new));
+    if to.exists() || !from.is_file() {
+        return Ok(false);
+    }
+    fs::create_dir_all(new)?;
+    fs::copy(from, to)?;
+    Ok(true)
+}
+
+#[cfg(not(windows))]
+fn platform_state_dir() -> PathBuf {
+    match std::env::var_os("XDG_STATE_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home_dir().join(".local/state"),
+    }
+}
+
+#[cfg(windows)]
+fn platform_state_dir() -> PathBuf {
+    match std::env::var_os("LOCALAPPDATA") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home_dir().join("AppData").join("Local"),
+    }
 }
 
 #[cfg(target_os = "macos")]
