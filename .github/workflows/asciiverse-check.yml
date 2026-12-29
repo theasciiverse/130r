@@ -31,14 +31,26 @@ jobs:
 
   # Not here: the seven full races, too slow without optimization. Two of them
   # compare with results from a Mac, whose math library rounds differently.
+  # This machine has no graphics card, so Mesa's software renderer draws for the
+  # 3D tests, one at a time. The game makes its pictures smaller when drawing
+  # is that slow, so two tests that expect the full size need a real card:
+  # run them by hand before a release.
   test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.ref }}
-      - run: rustup toolchain install 1.97.1 --profile minimal
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+      - run: sudo apt-get update -q && sudo apt-get install -qy mesa-vulkan-drivers
       - name: Tests
         run: |
           skip=$(sed 's/^^(//;s/)$$//;s/|/ --skip /g' scripts/full-race-tests.regex)
-          env 130R_NO_AUDIO=1 cargo +1.97.1 test --workspace --locked --no-fail-fast -- --skip $skip
+          env 130R_NO_AUDIO=1 cargo test --workspace --exclude cli --locked --no-fail-fast -- --skip $skip
+          env 130R_NO_AUDIO=1 cargo test -p cli --bins --test cli --test terminal --locked --no-fail-fast
+      - name: 3D view on the software renderer
+        if: ${{ !cancelled() }}
+        run: |
+          env 130R_NO_AUDIO=1 cargo test -p cli --test view3d --locked --no-fail-fast -- \
+            --test-threads=1 --skip m_toggles_between_the_local_and_full_minimap_in_the_3d_view \
+            --skip time_trial_minimap_draws_transparently_in_the_top_right_of_a_real_frame
