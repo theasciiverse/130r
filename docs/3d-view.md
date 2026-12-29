@@ -525,8 +525,7 @@ support (Kitty keyboard flags query reply vs auto-repeat fallback, with a
 recommendation to use a release-reporting terminal such as Ghostty 1.4+ or
 kitty for holding several keys at once), the chosen display path (honouring a
 forced Textmode in the Player profile, read-only) and install/upgrade guidance
-(`brew install --cask ghostty` / `kitty`, `brew upgrade --cask ghostty`, tmux
-passthrough note). It only reads the environment and the Player profile; it
+(download addresses of Ghostty and kitty, tmux passthrough note). It only reads the environment and the Player profile; it
 writes no file and does not enter the alternate screen.
 
 ## Screenshot gallery
@@ -545,7 +544,7 @@ circuit:
   Heavy rain variant.
 - **Suzuka** (files 11–24): main straight (Chase, T-cam, Cockpit), S Curves,
   Degner, Hairpin, Spoon, the back straight in Straight Mode, the overpass
-  from the upper deck and from the lower road underneath, 130R, the Casio
+  from the upper deck and from the lower road underneath, 130R, the final
   Triangle chicane, a 20-car grid pack and a Heavy rain variant.
 - **Buddh** (files 25–34): main straight (Chase, T-cam, Cockpit), the long
   T3–T4 back straight in Straight Mode, Turn 4 at the end of the back straight,
@@ -555,7 +554,7 @@ circuit:
   Turn 1 hill, the Esses, the T11–12 back straight in Straight Mode, the
   stadium section with the observation tower, and Turn 20.
 - **Monaco** (files 43–54): the harbour straight in Chase, T-cam and Cockpit
-  (harbour basin, yachts, pit wall), Casino Square, the Fairmont hairpin,
+  (harbour basin, yachts, pit wall), Casino Square, the hairpin,
   tunnel entry, tunnel interior in Cockpit, tunnel exit in T-cam, the Nouvelle
   Chicane, the Swimming Pool section, La Rascasse and a Heavy rain variant.
 

@@ -2,6 +2,8 @@
 
 # 130R — Terminal Formula Racing
 
+> **This is the Asciiverse edition** of [130R](https://github.com/yashghogre/130R) by Yash Ghogre. It adds the 3D view in block characters, so the game races in any terminal with 256 colors or more, and builds for Linux, macOS and Windows. [PATCHES.md](PATCHES.md) lists every change. Install it with `av install 130r` ([asciiverse.sh](https://asciiverse.sh)), or take an archive from the [releases](https://github.com/theasciiverse/130r/releases). Circuits: map data © OpenStreetMap contributors, ODbL 1.0.
+
 130R is a formula racing game that runs inside your terminal. It streams a real GPU-rendered 3D view into Ghostty 1.4+ or kitty, or falls back to a crisp Unicode Textmode in other terminals, and it simulates the car at a fixed 500 Hz: slip-based tyres, an 8-speed gearbox, Active Aero, Overtake Mode, Boost, energy management and a full set of 2026-style driver controls.
 
 Five real circuits (Monza, Suzuka, Monaco, COTA and Buddh) are built from OpenStreetMap centrelines plus hand-authored metadata. Ten fictional teams field 20 identical Spec cars. You can chase a Ghost in Time Trial, race 19 AI drivers in Quick Race, earn your grid slot in a Grand Prix, play a five-round Career, or host a live race for 2 to 8 human players — all from one Player profile.
@@ -14,72 +16,16 @@ More screenshots: [the full 54-image 3D view gallery](docs/screenshots/3d-view/)
 
 ## Install
 
-130R ships an official prebuilt binary for **macOS on Apple Silicon** only. Linux and Windows are not officially supported in v1, and CI tests the game on macOS only.
-
-### Install with npm
-
-If you have Node.js and npm, run 130R without installing it:
-
 ```sh
-npx 130r
+av install 130r
 ```
 
-Or install it globally so `130r` is on your `PATH`:
-
-```sh
-npm install -g 130r
-130r
-```
-
-The npm package is named `130r`. It carries the same macOS Apple Silicon binary as the release archive, with the circuit data embedded, so it needs no separate download. You do not need an npm account to run it. The npm package supports macOS on Apple Silicon only; npm refuses it on other systems with `EBADPLATFORM`. Use Ghostty 1.4+ or kitty for the 3D view.
-
-### One-line installer (macOS, Apple Silicon)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/yashghogre/130R/main/install.sh | sh
-```
-
-The installer:
-
-- checks that you are on macOS (Darwin) with an arm64 Mac and stops with a clear message otherwise;
-- downloads `130r-aarch64-apple-darwin.tar.gz` and `130r-aarch64-apple-darwin.tar.gz.sha256` from GitHub Releases with `curl`;
-- verifies the SHA-256 checksum with `shasum -a 256 -c` (or `sha256sum -c`) and refuses to install if the archive does not match;
-- unpacks `130r` and installs it to `~/.local/bin/130r` (it creates the directory if needed, with no `sudo`);
-- removes the macOS quarantine flag (`com.apple.quarantine`) from the installed binary;
-- runs `130r --version` to confirm the binary works;
-- tells you whether `~/.local/bin` is already on your `PATH`, or prints the exact `export PATH="…:$PATH"` line to add to your shell profile (open a new terminal afterwards).
-
-Overrides for the installer:
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `130R_VERSION` | latest GitHub Release | Install a specific release, for example `0.1.2` or `v0.1.2`. |
-| `130R_REPO` | `yashghogre/130R` | GitHub repository (`owner/name`) to download from. Forks can set this. |
-| `130R_BIN_DIR` | `$HOME/.local/bin` | Directory where `130r` is installed. |
-| `130R_RELEASE_BASE_URL` | GitHub Releases URL | Directory holding the release assets; used for mirrors or local tests. |
-
-Example with a pinned version (prefix overrides with `env`, because the variable names start with a digit and a shell cannot parse `130R_VERSION=… sh` on its own):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/yashghogre/130R/main/install.sh | env 130R_VERSION=0.1.2 sh
-```
-
-The same works for the other overrides, for example `env 130R_BIN_DIR="$HOME/bin" sh`. If you downloaded `install.sh` to a file, run `env 130R_VERSION=0.1.2 sh install.sh`.
-
-### Install with Cargo
-
-If you have Rust 1.91 or newer and the macOS build tools:
-
-```sh
-cargo install --git https://github.com/yashghogre/130R.git --locked --bin 130r cli
-```
-
-Cargo builds the release binary from source and installs it to `~/.cargo/bin/130r`. The trailing `cli` names the workspace package that contains the game binary; the repository also holds developer-only tools with their own binaries, so Cargo needs to know which package to build. Drop `--locked` only if you want Cargo to pick newer dependency versions inside the allowed ranges.
+That needs [av](https://asciiverse.sh). The same archives for Linux (glibc 2.35 or newer), macOS 11 or newer and Windows 10 or newer, on x86-64 and ARM64, are attached to the [releases](https://github.com/theasciiverse/130r/releases), with a `SHA256SUMS` file. Upstream's own npm package and installer are for its version and for Macs only: see [upstream's README](https://github.com/yashghogre/130R#readme).
 
 ### Build from source
 
 ```sh
-git clone https://github.com/yashghogre/130R.git
+git clone https://github.com/theasciiverse/130r.git
 cd 130r
 cargo build --release --bin 130r
 ./target/release/130r --version
@@ -94,29 +40,28 @@ The binary is `target/release/130r`. `cargo build --workspace --release` also bu
 130r doctor      # reports what your terminal supports and how to get the 3D view
 ```
 
-With `npx`, run `npx 130r --version` and `npx 130r doctor`.
 
 ### Requirements
 
 | Item | What you need |
 | --- | --- |
-| System | macOS on Apple Silicon (M-series) for the prebuilt binary; a Metal-capable GPU for the 3D view. Checked on macOS 27.2.1 on an Apple M5. |
-| npm install | Node.js and npm (for `npx 130r` or `npm install -g 130r`). The npm package carries the macOS Apple Silicon binary only; other systems get `EBADPLATFORM`. |
-| 3D view | Ghostty 1.4.0 or newer, or kitty, on the same machine. At least 60×16 cells; 130×42 cells shows the image and HUD comfortably. |
-| Held keys | Ghostty 1.4+ or kitty report key releases, so several keys can be held at once (for example throttle while steering). Other terminals fall back to auto-repeat with a 250 ms timeout. |
+| System | Linux, macOS or Windows. The 3D view needs a graphics card with Vulkan, Metal or DirectX 12; without one the game shows the circuit from above. |
+| 3D view | As pictures in Ghostty 1.4.0 or newer or kitty on the same machine; in block characters in every other terminal with 256 colors or more. At least 60×16 cells; a larger window gives a sharper picture. |
+| Held keys | Ghostty 1.4+, kitty and the Windows console report key releases, so several keys can be held at once. In other terminals the throttle stays on until you brake, and the other keys end 250 ms after their last repeat. |
 | Textmode | Any truecolour (24-bit) terminal. Terminals without truecolour, such as Terminal.app, get the readable 256-colour Textmode. 80×24 or larger is recommended; the two-column Paddock layout starts at 108×22. |
 | Audio | Optional. Without an output device the game runs silently. |
 | Source builds | Rust 1.91 or newer (iroh needs 1.91; the workspace uses edition 2024). Checked on Rust 1.100.0 on macOS 27.2.1 arm64. |
 
 ### Where your Player profile is saved
 
-130R keeps one Player profile per installation in your OS config directory:
+130R keeps one Player profile per installation in your state directory:
 
-- macOS: `~/Library/Application Support/130r/profile.json`
-- Linux: `~/.config/130r/profile.json` (or `$XDG_CONFIG_HOME/130r/profile.json`)
-- Windows: `%APPDATA%\130r\profile.json`
+- Linux and macOS: `~/.local/state/130r/profile.json` (or `$XDG_STATE_HOME/130r/profile.json`)
+- Windows: `%LOCALAPPDATA%\130r\profile.json`
 
-Set `130R_CONFIG_DIR` to store the profile in a different directory. Saves are written atomically. If a profile comes from a newer 130R version with a newer schema, 130R refuses to load it and leaves the file untouched.
+A profile of upstream's version in the OS config directory is copied there once, on the first start.
+
+Every setting named `130R_...` can also be written `R130_...`, because a shell cannot export a name that starts with a digit. Set `R130_CONFIG_DIR` to store the profile in a different directory. Saves are written atomically. If a profile comes from a newer 130R version with a newer schema, 130R refuses to load it and leaves the file untouched.
 
 ## Play
 
@@ -130,7 +75,7 @@ The game opens on the Paddock: a short launch splash (any key skips it, or set `
 | **Career** | One season of five Grand Prix rounds: Monza, Suzuka, Monaco, COTA, Buddh. Pick a fictional team, scheme, Race distance, AI difficulty and dry starting Compound; they are locked for the season. Each round draws its Weather preset before Qualifying (Dry 60%, Light rain 20%, Heavy rain 20%), and points go to the top 10 (25-18-15-12-10-8-6-4-2-1, no fastest-lap point, ties broken by countback). Each finished round is saved and locked; a new Career asks before replacing the active one. [Details](docs/career.md) |
 | **Multiplayer** | Live races for 2 to 8 human players with no AI cars. [Details](docs/multiplayer.md) |
 | **Records** | Best valid lap and sector times for every circuit and Weather preset: 5 circuits × 3 presets = 15 slots. |
-| **Settings** | Rename, Key bindings, Driving keys (WASD or Arrows, default WASD), Steering (Normal or Calm, default Calm), Camera (Chase camera, T-cam, Cockpit camera), Display (Auto, 3D view, Textmode), Resolution (640×360, 960×540, 1280×720), Sound (On/Off), Volume (0–100%, default 50%) and Back. |
+| **Settings** | Rename, Key bindings, Driving keys (WASD or Arrows, default WASD), Steering (Normal or Calm, default Calm), Camera (Chase camera, T-cam, Cockpit camera), Display (Auto, 3D view, 3D blocks, Textmode), Resolution (640×360, 960×540, 1280×720), Sound (On/Off), Volume (0–100%, default 50%) and Back. |
 
 Between sessions, all three things are automatic: settings and key bindings save when you change them in Settings, a faster valid Time Trial lap writes its record and Ghost to the Player profile straight away, and Career progress saves after every completed round.
 
@@ -248,14 +193,9 @@ Full guide, protocol notes, measured numbers and what is still pending: [docs/mu
 
 ### Getting the 3D view
 
-The 3D view needs Ghostty 1.4.0+ or kitty on the same machine. With Homebrew:
+Every terminal with 256 colors or more shows the 3D view in block characters. For full pictures use Ghostty 1.4.0 or newer (<https://ghostty.org/download>) or kitty (<https://sw.kovidgoyal.net/kitty/binary/>) on the same machine.
 
-```sh
-brew install --cask ghostty    # or: brew install --cask kitty
-brew upgrade --cask ghostty    # if your Ghostty is older than 1.4.0
-```
-
-Start `130r` directly inside that terminal window, not through a terminal multiplexer or SSH session. Inside tmux the 3D view is best effort (tmux 3.3+ with `set -g allow-passthrough on` and Ghostty 1.4+ or kitty as the outer terminal); over SSH it uses slower inline frames and is best effort. For 60 fps, run 130R locally.
+For the pictures, start `130r` directly inside that terminal window, not through a terminal multiplexer or SSH session. Inside tmux the 3D view is best effort (tmux 3.3+ with `set -g allow-passthrough on` and Ghostty 1.4+ or kitty as the outer terminal); over SSH it uses slower inline frames and is best effort. For 60 fps, run 130R locally.
 
 `130r doctor` only reads your environment and Player profile and changes nothing. It reports:
 
@@ -291,7 +231,7 @@ Start `130r` directly inside that terminal window, not through a terminal multip
 
 - [Controls](docs/controls.md), [Sound](docs/sound.md), [3D view](docs/3d-view.md), [Multiplayer](docs/multiplayer.md), [Paddock UI](docs/ui.md)
 - [Quick Race and AI drivers](docs/race.md), [Grand Prix and Qualifying](docs/grand-prix.md), [Career](docs/career.md), [Time Trial, Ghosts and records](docs/time-trial.md), [Compounds, Tyre wear and Weather](docs/tyres-weather.md), [Pit stops and Aero damage](docs/pit-damage.md)
-- [Track data and provenance](data/tracks/README.md), [architecture decisions](docs/adr/), [glossary](GLOSSARY.md), [style guide](STYLEGUIDE.md), [releasing](docs/releasing.md)
+- [Track data and provenance](data/tracks/README.md), [architecture decisions](docs/adr/), [glossary](GLOSSARY.md), [style guide](STYLEGUIDE.md)
 
 ## Licences and attributions
 
@@ -303,7 +243,7 @@ The code in this repository is licensed under **MIT OR Apache-2.0**, at your opt
 
 The circuit centrelines in `data/tracks/` and `data/tracks/drafts/` come from **OpenStreetMap** via the Overpass API.
 
-**© OpenStreetMap contributors** — licensed under the Open Database License (ODbL) 1.0: <https://www.opendatacommons.org/licenses/odbl/1-0/>. The full ODbL 1.0 text is in [npm/ODbL-1.0.txt](npm/ODbL-1.0.txt) and is included in the npm package.
+**© OpenStreetMap contributors** — licensed under the Open Database License (ODbL) 1.0: <https://www.opendatacommons.org/licenses/odbl/1-0/>. The full ODbL 1.0 text is in [npm/ODbL-1.0.txt](npm/ODbL-1.0.txt) and is included in every archive.
 
 The track data folder is a derivative database of OpenStreetMap data and is kept separate from the game code. Any copy or redistribution of those files must keep the attribution and the ODbL terms; see [data/tracks/README.md](data/tracks/README.md) for the per-circuit sources (OSM relation or way IDs and snapshot timestamps) and what is sourced versus estimated.
 
