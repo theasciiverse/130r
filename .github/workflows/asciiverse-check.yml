@@ -1,0 +1,44 @@
+# Upstream's own checks, with our changes: formatter, clippy with warnings
+# denied and the tests. The release workflow calls it; by hand it checks a
+# branch. Formatter and clippy are of the current stable Rust, as upstream
+# has them; the tests use the Rust the release is built with.
+
+name: asciiverse-check
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --workspace --all-targets --locked --keep-going
+        env:
+          CARGO_BUILD_WARNINGS: deny
+
+  # Not here: the seven full races, too slow without optimization. Two of them
+  # compare with results from a Mac, whose math library rounds differently.
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Tests
+        run: |
+          skip=$(sed 's/^^(//;s/)$$//;s/|/ --skip /g' scripts/full-race-tests.regex)
+          env 130R_NO_AUDIO=1 cargo +1.97.1 test --workspace --locked --no-fail-fast -- --skip $skip

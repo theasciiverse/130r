@@ -29,25 +29,12 @@ permissions:
   contents: write
 
 jobs:
-  # Upstream's own checks, with our changes. The seven full races compiled
-  # without optimization take too long here; two of them compare with results
-  # from a Mac, whose math library rounds differently.
   check:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
-      - name: Rust
-        run: |
-          rustup toolchain install "$RUST" --profile minimal -c rustfmt -c clippy
-          rustup default "$RUST"
-      - run: cargo fmt --all -- --check
-      - run: CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked
-      - name: Tests
-        run: |
-          skip=$(sed 's/^^(//;s/)$$//;s/|/ --skip /g' scripts/full-race-tests.regex)
-          env 130R_NO_AUDIO=1 cargo test --workspace --locked -- --skip $skip
+    uses: ./.github/workflows/asciiverse-check.yml
+    permissions:
+      contents: read
+    with:
+      ref: ${{ inputs.tag || github.ref_name }}
 
   build:
     strategy:

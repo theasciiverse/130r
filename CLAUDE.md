@@ -10,7 +10,7 @@ rules for the code; follow them in code. The engine is left alone.
   never push); ours is branch `asciiverse`, `origin`
   github.com/theasciiverse/130r.
 - Needs Rust 1.97. On rover: `RUSTC=rustc-1.97 cargo-1.97 ...`; clippy for it
-  is missing there, the release workflow's `check` job runs it.
+  is missing there, `asciiverse-check.yml` runs it.
 - Test: `env 130R_NO_AUDIO=1 cargo test --workspace -- --skip ...` with the
   names in `scripts/full-race-tests.regex` (five minutes).
 - Whole game by script: `python3 asciiverse/play-check.py PATH/TO/130r

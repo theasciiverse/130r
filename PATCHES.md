@@ -54,8 +54,8 @@ made from OpenStreetMap data (© OpenStreetMap contributors, ODbL 1.0,
 ## Packaging
 
 - Upstream's workflows, which publish to npm, and `docs/releasing.md` are
-  gone. `asciiverse-release.yml` runs formatter, clippy and tests and builds
-  six archives; `asciiverse-smoke.yml` installs and plays them.
+  gone. `asciiverse-check.yml` runs formatter, clippy and tests,
+  `asciiverse-release.yml` calls it and builds six archives; `asciiverse-smoke.yml` installs and plays them.
 - `asciiverse/`: catalog drafts, preview, play-check and the script that
   collects the licenses of the crates (`LICENSES-DEPENDENCIES.txt`).
 - `README.md`: install, requirements and folders of this edition.
