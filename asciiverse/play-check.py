@@ -231,7 +231,7 @@ lines = [re.sub(r"[│║|]", " ", line).strip() for line in host.text().splitli
 start = next(i for i, line in enumerate(lines) if "TICKET endpoint" in line)
 ticket = lines[start].split("TICKET ", 1)[1].strip()
 for line in lines[start + 1:]:
-    if not re.fullmatch(r"[a-z0-9]{8,}", line):
+    if not re.fullmatch(r"[a-z0-9]+", line):
         break
     ticket += line
 guest.down_to("Join race")
