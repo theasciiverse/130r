@@ -179,7 +179,7 @@ impl CellPainter {
                 for line in top..bottom {
                     let start = (line * width + left) * 4;
                     let end = (line * width + right) * 4;
-                    for pixel in pixels[start..end].chunks_exact(4) {
+                    for pixel in pixels[start..end].as_chunks::<4>().0 {
                         for (total, value) in sum.iter_mut().zip(pixel) {
                             *total += i32::from(*value);
                         }
