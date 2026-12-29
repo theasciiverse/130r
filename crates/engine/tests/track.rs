@@ -425,7 +425,7 @@ fn suzuka_metadata_covers_every_feature_the_game_needs() {
     assert_eq!(corner_name("T11"), Some("Hairpin"));
     assert_eq!(corner_name("T13-14"), Some("Spoon Curve"));
     assert_eq!(corner_name("T15"), Some("130R"));
-    assert_eq!(corner_name("T16"), Some("Casio Triangle"));
+    assert_eq!(corner_name("T16"), Some("Final Chicane"));
     assert_eq!(corner_name("T18"), Some("Last Curve"));
 
     // 20 grid slots before the start/finish line, alternating sides.
@@ -2595,7 +2595,7 @@ fn monaco_metadata_covers_the_street_circuit_features() {
             .unwrap_or_else(|| panic!("missing corner {turns}"))
     };
     assert_eq!(corner("T1").name, "Sainte-Dévote");
-    assert_eq!(corner("T6").name, "Fairmont Hairpin");
+    assert_eq!(corner("T6").name, "Hairpin");
     assert_eq!(corner("T18-19").name, "Antony Noghès");
     assert!(
         corner("T6").exit_s_m - corner("T6").entry_s_m < 100.0,
