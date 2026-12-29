@@ -86,7 +86,7 @@ jobs:
             file stage/130r
             if [ "${{ runner.os }}" = Linux ]; then
               ldd stage/130r
-              if ldd stage/130r | grep -qE 'asound|vulkan'; then exit 1; fi
+              if ldd stage/130r | grep -qE 'asound|vulkan|udev'; then exit 1; fi
             else
               otool -L stage/130r
             fi
