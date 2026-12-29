@@ -1,0 +1,16 @@
+# Takes the place of crates.io's libudev-sys (see [patch.crates-io] in the
+# workspace manifest), which gilrs uses on Linux. That one links libudev, so
+# the game would not start on a system without it.
+[package]
+name = "libudev-sys"
+version = "0.1.4"
+description = "The libudev functions gilrs calls, loaded at run time"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

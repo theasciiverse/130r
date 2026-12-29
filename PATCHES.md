@@ -31,6 +31,14 @@ made from OpenStreetMap data (© OpenStreetMap contributors, ODbL 1.0,
 - **Sound on Linux** (`crates/cli/src/alsa_out.rs`, new; `audio_out.rs`,
   `Cargo.toml`): the ALSA library is loaded when the game starts, not linked.
   Without it, or without a sound device, the game is silent.
+- **Gamepad** (`crates/cli/src/gamepad.rs`, new; the session and menu loops):
+  written as branch `gamepad` on upstream's `main`, meant to be offered there,
+  and merged here. Ours on top: hints that fit narrow windows, a pedal pressed
+  on the pad ends a throttle that a key left on, `R130_...` names and lines in
+  the session log.
+- **libudev at run time** (`crates/libudev`, new; `Cargo.toml`): gilrs finds
+  gamepads on Linux with this library and would link it. Ours loads it when
+  the game starts; without it there is no gamepad and all else works.
 - **State folder** (`crates/engine/src/profile.rs`): the profile is in
   `$XDG_STATE_HOME/130r` (default `~/.local/state/130r`; Windows
   `%LOCALAPPDATA%\130r`) instead of the config folder. An old profile is

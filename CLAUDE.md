@@ -17,6 +17,9 @@ rules for the code; follow them in code. The engine is left alone.
   --need-3d` (80 seconds; needs pyte and ptyprocess).
 - Scripts use the `R130_...` names: dash drops names that start with a digit.
   Scripted runs set `R130_CONFIG_DIR` or a scratch `HOME` in the same command.
+- Gamepad code: change it on branch `gamepad` first (upstream's code only, no
+  Asciiverse wording), then merge that into `asciiverse`. Tests write pad
+  changes to the file named in `130R_TEST_GAMEPAD` (debug builds).
 - Tags: `v<upstream's version>-av.<n>`; push it, then run the smoke workflow
   with `-f tag=...`. CI has no graphics card: Linux uses Mesa's software
   renderer, macOS and Windows check whatever they have.

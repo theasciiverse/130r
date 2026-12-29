@@ -3,6 +3,8 @@
 What could go back to [yashghogre/130R](https://github.com/yashghogre/130R).
 Nothing has been sent; David decides.
 
+- Gamepad support: ready as branch `gamepad`, one commit on upstream's `main`.
+
 1. The 3D view in block characters, for terminals without pictures.
 2. The throttle that stays on where the terminal reports no key releases.
 3. Status lines that fit in 80 columns.

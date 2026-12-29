@@ -27,6 +27,7 @@ use engine::track::{TrackGeometry, TrackPack};
 
 use crate::audio_out::AudioSession;
 use crate::caps::{self, DisplayPath, EnvHints};
+use crate::gamepad::{self, PadButton};
 use crate::hud_fit::{self, HudRows};
 use crate::keyboard::{HeldKeys, HoldMode, KeyboardEnhancement};
 use crate::paddock;
@@ -153,6 +154,64 @@ pub(crate) fn key_label(bindings: &Bindings, keys: Keys, action: Action) -> Stri
         .active_key(keys.preset, keys.driving, action)
         .map(key_glyph)
         .unwrap_or_else(|| "-".to_string())
+}
+
+/// Name of the control for `action` on the device the player uses: the bound
+/// key, or the gamepad button after gamepad input.
+pub(crate) fn control_label(bindings: &Bindings, keys: Keys, action: Action) -> String {
+    if gamepad::in_use() {
+        gamepad::label(action).to_string()
+    } else {
+        key_label(bindings, keys, action)
+    }
+}
+
+/// Pause panel under the line that says what is frozen.
+pub(crate) fn pause_lines(first: &str, bindings: &Bindings, keys: Keys) -> [String; 4] {
+    let resume = control_label(bindings, keys, Action::Pause);
+    let quit = if gamepad::in_use() {
+        "View   Quit session"
+    } else {
+        "Q    Quit session"
+    };
+    [
+        first.to_string(),
+        String::new(),
+        format!("{resume}  Resume"),
+        quit.to_string(),
+    ]
+}
+
+/// Labels of the yes and no answers in the session dialogs.
+fn yes_no() -> (&'static str, &'static str) {
+    if gamepad::in_use() {
+        ("A", "B")
+    } else {
+        ("Y", "N")
+    }
+}
+
+/// Quit and leave confirmation panels: what is lost, then both answers.
+pub(crate) fn confirm_lines(first: &str, yes: &str, no: &str) -> [String; 4] {
+    let (yes_key, no_key) = yes_no();
+    [
+        first.to_string(),
+        String::new(),
+        format!("{yes_key}    {yes}"),
+        format!("{no_key}    {no}"),
+    ]
+}
+
+/// Title of the leave confirmation in a live race.
+pub(crate) fn leave_title() -> String {
+    let (yes, no) = yes_no();
+    format!(" Leave race? {yes}/{no} ")
+}
+
+/// The leave confirmation as the 3D view's status row.
+pub(crate) fn leave_status_line() -> String {
+    let (yes, no) = yes_no();
+    format!(" Leave race? {yes}/{no}   {yes} leave race   {no} keep racing")
 }
 
 fn action_for_key(bindings: &Bindings, keys: Keys, key: Key) -> Option<Action> {
@@ -369,6 +428,11 @@ pub fn run(
     Ok(outcome)
 }
 
+const PAUSED_LINE: &str = "Session clock frozen.";
+const LOST_LINE: &str = "Your lap times will be lost.";
+pub(crate) const QUIT_ANSWER: &str = "Quit to main menu";
+pub(crate) const KEEP_DRIVING_ANSWER: &str = "Keep driving";
+
 type LoopExit = Result<(SessionOutcome, InputLog), String>;
 
 /// Debug-build diagnostic hook: when `130R_TEST_PIT_START` is set, starts the
@@ -454,12 +518,13 @@ fn run_loop(
     let mut current = prev;
     let audio = AudioSession::start(settings);
     audio.publish(current);
+    gamepad::start_session();
 
     let outcome = loop {
         let frame_start = Instant::now();
         let mut quit: Option<SessionOutcome> = None;
         while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
-            match crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))? {
+            match gamepad::read_event().map_err(|err| format!("terminal error: {err}"))? {
                 Event::Key(key) => {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -486,6 +551,17 @@ fn run_loop(
                 Event::FocusLost => held.clear(),
                 _ => {}
             }
+        }
+        if quit.is_none() {
+            quit = handle_gamepad(
+                &mut state,
+                None,
+                bindings,
+                keys,
+                &mut held,
+                &mut pending,
+                &mut || {},
+            );
         }
         if let Some(result) = quit {
             break result;
@@ -681,6 +757,77 @@ pub(crate) fn handle_key(
     None
 }
 
+/// Applies the pad for one frame: the buttons pressed since the last frame act
+/// like the keys of the same action, and `held` takes over the pedals and
+/// steering. `leave_dialog` is given in a live race, where Start opens the
+/// leave confirmation instead of pausing. Returns an outcome when the player
+/// confirmed quitting or leaving.
+pub(crate) fn handle_gamepad(
+    state: &mut PauseState,
+    mut leave_dialog: Option<&mut bool>,
+    bindings: &Bindings,
+    keys: Keys,
+    held: &mut HeldKeys,
+    pending: &mut ActionState,
+    camera_cycle: &mut dyn FnMut(),
+) -> Option<SessionOutcome> {
+    for button in gamepad::pressed() {
+        if let Some(open) = leave_dialog.as_deref_mut()
+            && *open
+        {
+            match button {
+                PadButton::A => return Some(SessionOutcome::QuitToMenu),
+                PadButton::B | PadButton::Start => {
+                    *open = false;
+                    gamepad::drop_buttons();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match (*state, button) {
+            (PauseState::ConfirmQuit, PadButton::A) => return Some(SessionOutcome::QuitToMenu),
+            (PauseState::ConfirmQuit, PadButton::B) => *state = PauseState::Paused,
+            (PauseState::Paused, PadButton::View) => *state = PauseState::ConfirmQuit,
+            (PauseState::Paused, PadButton::Start | PadButton::B) => {
+                *state = PauseState::Running;
+                *pending = ActionState::default();
+                gamepad::drop_buttons();
+            }
+            (PauseState::ConfirmQuit | PauseState::Paused, _) => {}
+            (PauseState::Running, PadButton::Start) => {
+                match leave_dialog.as_deref_mut() {
+                    Some(open) => *open = true,
+                    None => *state = PauseState::Paused,
+                }
+                held.clear();
+                *pending = ActionState::default();
+            }
+            (PauseState::Running, PadButton::View) => camera_cycle(),
+            (PauseState::Running, _) => {
+                // Beginner has no gears, aero or MFD: the same rule as its keys.
+                let bit = gamepad::action(button)
+                    .filter(|&action| {
+                        bindings
+                            .active_key(keys.preset, keys.driving, action)
+                            .is_some()
+                    })
+                    .and_then(edge_bit);
+                if let Some(bit) = bit {
+                    *pending = pending.with(bit, true);
+                }
+            }
+        }
+    }
+    let driving = *state == PauseState::Running && !leave_dialog.is_some_and(|open| *open);
+    held.set_gamepad(if driving {
+        gamepad::held()
+    } else {
+        ActionState::default()
+    });
+    None
+}
+
 pub(crate) struct View {
     pub(crate) grid: Grid,
     pub(crate) map: TrackMap,
@@ -703,12 +850,17 @@ pub(crate) struct View {
     start_guidance: String,
     pause_lines: [String; 4],
     confirm_lines: [String; 4],
+    /// The hints name gamepad buttons instead of keys.
+    gamepad_hints: bool,
 }
 
 /// Key hints for the scheme, each with a rank: narrow terminals leave out the
 /// highest ranks first. Beginner lists only its reduced key set, Advanced every
 /// 2026 control. A live race has no pause: Esc opens the leave confirmation.
 fn hint_items(bindings: &Bindings, keys: Keys, hold: HoldMode, live: bool) -> Vec<(u8, String)> {
+    if gamepad::in_use() {
+        return gamepad::hint_items(keys.preset, live);
+    }
     let key = |action| key_label(bindings, keys, action);
     let pair = |first, second| format!("{}/{}", key(first), key(second));
     let leave = if live {
@@ -796,14 +948,17 @@ fn start_guidance_for(bindings: &Bindings, keys: Keys, hold: HoldMode) -> String
     match keys.preset {
         Preset::Beginner => format!(
             "Hold {} throttle - launch assist holds the car and releases it at lights out",
-            key_label(bindings, keys, Action::Throttle)
+            control_label(bindings, keys, Action::Throttle)
         ),
+        Preset::Advanced if gamepad::in_use() => {
+            "Hold LT clutch + RT throttle to set revs; release LT at lights out".to_string()
+        }
         Preset::Advanced => format!(
             "Hold {} clutch + {} / {} throttle to set revs; release {} at lights out",
-            key_label(bindings, keys, Action::Brake),
-            key_label(bindings, keys, Action::Throttle),
-            key_label(bindings, keys, Action::HalfThrottle),
-            key_label(bindings, keys, Action::Brake)
+            control_label(bindings, keys, Action::Brake),
+            control_label(bindings, keys, Action::Throttle),
+            control_label(bindings, keys, Action::HalfThrottle),
+            control_label(bindings, keys, Action::Brake)
         ),
     }
 }
@@ -822,7 +977,6 @@ impl View {
         let hint_items = hint_items(bindings, keys, hold, false);
         let hints = hud_fit::fit_hints(&hint_items, cols.saturating_sub(1));
         let start_guidance = start_guidance_for(bindings, keys, hold);
-        let pause_key = key_label(bindings, keys, Action::Pause);
         Self {
             grid: Grid::new(cols.max(1), rows.max(1)),
             map: TrackMap::new(
@@ -850,18 +1004,9 @@ impl View {
             ),
             link_tag: None,
             start_guidance,
-            pause_lines: [
-                "Session clock frozen.".to_string(),
-                String::new(),
-                format!("{pause_key}  Resume"),
-                "Q    Quit session".to_string(),
-            ],
-            confirm_lines: [
-                "Your lap times will be lost.".to_string(),
-                String::new(),
-                "Y    Quit to main menu".to_string(),
-                "N    Keep driving".to_string(),
-            ],
+            pause_lines: pause_lines(PAUSED_LINE, bindings, keys),
+            confirm_lines: confirm_lines(LOST_LINE, QUIT_ANSWER, KEEP_DRIVING_ANSWER),
+            gamepad_hints: gamepad::in_use(),
         }
     }
 
@@ -871,13 +1016,17 @@ impl View {
         self.hold = hold;
         self.hint_items = hint_items(bindings, self.keys, hold, live);
         self.start_guidance = start_guidance_for(bindings, self.keys, hold);
+        self.gamepad_hints = gamepad::in_use();
+        self.pause_lines = pause_lines(PAUSED_LINE, bindings, self.keys);
+        self.confirm_lines = confirm_lines(LOST_LINE, QUIT_ANSWER, KEEP_DRIVING_ANSWER);
         self.fit_hints();
     }
 
     /// Keeps the hints in step with `held`, which may find out during the
-    /// session that no key releases are reported.
+    /// session that no key releases are reported, and with the player, who may
+    /// change between keys and gamepad.
     pub(crate) fn follow_keys(&mut self, bindings: &Bindings, held: &HeldKeys, live: bool) {
-        if held.mode() != self.hold {
+        if held.mode() != self.hold || gamepad::in_use() != self.gamepad_hints {
             self.set_driving(bindings, held.mode(), live);
         }
     }
@@ -2559,7 +2708,11 @@ impl View {
         let _ = grid.put_str(
             inner_left,
             hint_row,
-            "O close  Tab page  ;/' row  ,/. adjust",
+            if self.gamepad_hints {
+                "Up close  R3 page  Right stick row/set"
+            } else {
+                "O close  Tab page  ;/' row  ,/. adjust"
+            },
             INK_DIM,
             false,
         );
@@ -2716,7 +2869,11 @@ impl View {
         let _ = grid.put_str(
             1,
             hint_row,
-            " O close  Tab next page  ;/' select row  ,/. adjust",
+            if self.gamepad_hints {
+                " D-pad up close  R3 next page  Right stick select row and adjust"
+            } else {
+                " O close  Tab next page  ;/' select row  ,/. adjust"
+            },
             INK_DIM,
             false,
         );
@@ -2948,17 +3105,18 @@ pub(crate) fn status_line(
     match state {
         PauseState::Running if look_back => format!(
             " Camera: Look back   release {} to return to {}",
-            key_label(bindings, keys, Action::LookBack),
+            control_label(bindings, keys, Action::LookBack),
             camera.label()
         ),
         PauseState::Running => {
-            let cycle = key_label(bindings, keys, Action::CameraCycle);
-            let back = key_label(bindings, keys, Action::LookBack);
+            let cycle = control_label(bindings, keys, Action::CameraCycle);
+            let back = control_label(bindings, keys, Action::LookBack);
             let short = format!(
                 " Camera: {}   {cycle} cycles camera   hold {back} Look back",
                 camera.label()
             );
-            let last = if blocks {
+            // The map has no button on the gamepad.
+            let last = if blocks && !gamepad::in_use() {
                 "M whole map"
             } else {
                 "resolution steps automatically"
@@ -2966,18 +3124,24 @@ pub(crate) fn status_line(
             hud_fit::first_fitting(&[format!("{short}   {last}"), short], width)
         }
         PauseState::Paused => format!(
-            " PAUSED - session clock frozen.   {} resume   Q quit session",
-            key_label(bindings, keys, Action::Pause)
+            " PAUSED - session clock frozen.   {} resume   {} quit session",
+            control_label(bindings, keys, Action::Pause),
+            if gamepad::in_use() { "View" } else { "Q" }
         ),
-        PauseState::ConfirmQuit => hud_fit::first_fitting(
-            &[
-                " Quit session? Your lap times will be lost.   Y quit to main menu   N keep driving"
-                    .to_string(),
-                " Quit session? Lap times will be lost.   Y quit to menu   N keep driving"
-                    .to_string(),
-            ],
-            width,
-        ),
+        PauseState::ConfirmQuit => {
+            let (yes, no) = yes_no();
+            hud_fit::first_fitting(
+                &[
+                    format!(
+                        " Quit session? Your lap times will be lost.   {yes} quit to main menu   {no} keep driving"
+                    ),
+                    format!(
+                        " Quit session? Lap times will be lost.   {yes} quit to menu   {no} keep driving"
+                    ),
+                ],
+                width,
+            )
+        }
     }
 }
 

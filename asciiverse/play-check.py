@@ -27,6 +27,7 @@ base = {k: v for k, v in os.environ.items()
                              "NO_COLOR", "SSH_", "130R_", "R130_"))}
 base.update(HOME=home, USERPROFILE=home, TERM="xterm-256color", COLORTERM="truecolor",
             LANG="C.UTF-8", R130_SKIP_SPLASH="1", R130_RACE_SEED="130")
+base["R130_NO_GAMEPAD"] = "1"
 if "CHECK_SOUND" not in os.environ:
     base["R130_NO_AUDIO"] = "1"
 BLOCKS = set("▘▝▀▖▌▞▛▗▚▐▜▄▙▟")

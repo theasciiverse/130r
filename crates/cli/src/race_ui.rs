@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use engine::car::WeatherPreset;
 use engine::career::{CAREER_ROUND_COUNT, points_for_position};
-use engine::input::{Action, ActionState, Bindings, Preset};
+use engine::input::{ActionState, Bindings, Preset};
 use engine::log::TrackId;
 use engine::profile::Settings;
 use engine::qualifying::{
@@ -27,14 +27,14 @@ use net::{ClientSession, HostSession};
 
 use crate::audio_out::AudioSession;
 use crate::caps::{self, Capability, DisplayPath, EnvHints};
+use crate::gamepad::{self, MenuButton, MenuEvent};
 use crate::hud_fit::WIDE_ROWS;
 use crate::keyboard::{HeldKeys, HoldMode, KeyboardEnhancement};
 use crate::multiplayer::PathReporter;
 use crate::paddock::{self, HeaderProfile, Rect};
 use crate::race_source::RaceSource;
 use crate::session_ui::{
-    self, Keys, LiveKey, PauseState, SessionOutcome, View, circuit_title, draw_panel, key_label,
-    load_track,
+    self, Keys, LiveKey, PauseState, SessionOutcome, View, circuit_title, draw_panel, load_track,
 };
 use crate::textmode::{
     ColourMode, Grid, INK_ACCENT, INK_BAD, INK_DIM, INK_LABEL, INK_VALUE, Ink, team_ink,
@@ -913,12 +913,13 @@ fn run_text_loop(
     let max_gap_ns = MAX_FRAME_GAP_MS * 1_000_000;
     let mut last_frame = Instant::now();
     let audio = AudioSession::start(settings);
+    gamepad::start_session();
 
     let end = loop {
         let frame_start = Instant::now();
         let mut quit: Option<SessionOutcome> = None;
         while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
-            match crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))? {
+            match gamepad::read_event().map_err(|err| format!("terminal error: {err}"))? {
                 Event::Key(key) => {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -959,6 +960,20 @@ fn run_text_loop(
                 }
                 Event::FocusLost => held.clear(),
                 _ => {}
+            }
+        }
+        if quit.is_none() {
+            quit = session_ui::handle_gamepad(
+                &mut state,
+                live.then_some(&mut leave_dialog),
+                bindings,
+                keys,
+                &mut held,
+                &mut pending,
+                &mut || {},
+            );
+            if live && quit.is_some() {
+                source.leave(epoch.elapsed());
             }
         }
         if let Some(outcome) = quit {
@@ -1094,12 +1109,13 @@ fn run_qualifying_textmode(
     let mut current = prev;
     let audio = AudioSession::start(settings);
     audio.publish(current.player);
+    gamepad::start_session();
 
     let end = loop {
         let frame_start = Instant::now();
         let mut quit: Option<SessionOutcome> = None;
         while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
-            match crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))? {
+            match gamepad::read_event().map_err(|err| format!("terminal error: {err}"))? {
                 Event::Key(key) => {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1126,6 +1142,17 @@ fn run_qualifying_textmode(
                 Event::FocusLost => held.clear(),
                 _ => {}
             }
+        }
+        if quit.is_none() {
+            quit = session_ui::handle_gamepad(
+                &mut state,
+                None,
+                bindings,
+                keys,
+                &mut held,
+                &mut pending,
+                &mut || {},
+            );
         }
         if let Some(outcome) = quit {
             break PhaseEnd::Quit(outcome);
@@ -1198,21 +1225,15 @@ fn draw_qualifying_textmode(
     match state {
         PauseState::Running => {}
         PauseState::Paused => {
-            let lines = [
-                "Qualifying clock frozen.".to_string(),
-                String::new(),
-                format!("{}  Resume", key_label(bindings, keys, Action::Pause)),
-                "Q    Quit session".to_string(),
-            ];
+            let lines = session_ui::pause_lines("Qualifying clock frozen.", bindings, keys);
             draw_panel(&mut view.grid, " PAUSED ", &lines);
         }
         PauseState::ConfirmQuit => {
-            let lines = [
-                "Your Qualifying time will be lost.".to_string(),
-                String::new(),
-                "Y    Quit to main menu".to_string(),
-                "N    Keep driving".to_string(),
-            ];
+            let lines = session_ui::confirm_lines(
+                "Your Qualifying time will be lost.",
+                session_ui::QUIT_ANSWER,
+                session_ui::KEEP_DRIVING_ANSWER,
+            );
             draw_panel(&mut view.grid, " Quit session? ", &lines);
         }
     }
@@ -1289,32 +1310,22 @@ fn draw_textmode(
     }
     view.draw_footer();
     if leave_dialog {
-        let lines = [
-            "No pause in a live race.".to_string(),
-            String::new(),
-            "Y    Leave race".to_string(),
-            "N    Keep racing".to_string(),
-        ];
-        draw_panel(&mut view.grid, " Leave race? Y/N ", &lines);
+        let lines =
+            session_ui::confirm_lines("No pause in a live race.", "Leave race", "Keep racing");
+        draw_panel(&mut view.grid, &session_ui::leave_title(), &lines);
     } else {
         match state {
             PauseState::Running => {}
             PauseState::Paused => {
-                let lines = [
-                    "Race clock frozen.".to_string(),
-                    String::new(),
-                    format!("{}  Resume", key_label(bindings, keys, Action::Pause)),
-                    "Q    Quit session".to_string(),
-                ];
+                let lines = session_ui::pause_lines("Race clock frozen.", bindings, keys);
                 draw_panel(&mut view.grid, " PAUSED ", &lines);
             }
             PauseState::ConfirmQuit => {
-                let lines = [
-                    "The race result will be lost.".to_string(),
-                    String::new(),
-                    "Y    Quit to main menu".to_string(),
-                    "N    Keep racing".to_string(),
-                ];
+                let lines = session_ui::confirm_lines(
+                    "The race result will be lost.",
+                    session_ui::QUIT_ANSWER,
+                    "Keep racing",
+                );
                 draw_panel(&mut view.grid, " Quit session? ", &lines);
             }
         }
@@ -2547,9 +2558,20 @@ fn show_results(
     let (mut cols, mut rows) = results_terminal_size();
     draw_results_frame(screen, profile, colour, cols, rows)
         .map_err(|err| format!("terminal error: {err}"))?;
+    gamepad::drop_buttons();
     loop {
-        let event =
-            crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))?;
+        let input = gamepad::next_event(None).map_err(|err| format!("terminal error: {err}"))?;
+        let event = match input {
+            Some(MenuEvent::Terminal(event)) => event,
+            Some(MenuEvent::Pad(MenuButton::Confirm)) => return Ok(ScreenExit::Next),
+            Some(MenuEvent::Pad(MenuButton::Back)) => return Ok(ScreenExit::QuitToMenu),
+            Some(MenuEvent::Pad(_) | MenuEvent::PadGone) => {
+                draw_results_frame(screen, profile, colour, cols, rows)
+                    .map_err(|err| format!("terminal error: {err}"))?;
+                continue;
+            }
+            None => continue,
+        };
         match event {
             Event::Resize(new_cols, new_rows) => {
                 if new_cols > 0 && new_rows > 0 {

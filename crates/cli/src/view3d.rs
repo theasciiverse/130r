@@ -32,6 +32,7 @@ use engine::track::TrackGeometry;
 use crate::audio_out::AudioSession;
 use crate::caps::{self, Capability, DisplayPath};
 use crate::cells::{self, CellPainter};
+use crate::gamepad;
 use crate::keyboard::{HeldKeys, HoldLatch, HoldMode};
 use crate::kitty::{self, FrameSize, Medium};
 use crate::presenter::{self, Presenter, PresenterConfig};
@@ -1044,6 +1045,7 @@ fn run_loop(
     let period = Duration::from_nanos(1_000_000_000 / fps);
     let loop_started = Instant::now();
     let mut next_deadline = loop_started + period;
+    gamepad::start_session();
     let mut last_tick_time = loop_started;
     let mut last_camera_time = loop_started;
     let end = loop {
@@ -1051,7 +1053,7 @@ fn run_loop(
         let mut quit: Option<SessionOutcome> = None;
         let mut resized_to: Option<Layout> = None;
         while event::poll(Duration::ZERO).map_err(|err| format!("terminal error: {err}"))? {
-            match crate::debug_log::read_event().map_err(|err| format!("terminal error: {err}"))? {
+            match gamepad::read_event().map_err(|err| format!("terminal error: {err}"))? {
                 Event::Key(key) => {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1144,6 +1146,28 @@ fn run_loop(
                     look_back_latch.clear();
                 }
                 _ => {}
+            }
+        }
+        if quit.is_none() {
+            quit = session_ui::handle_gamepad(
+                &mut state,
+                live.then_some(&mut leave_dialog),
+                bindings,
+                input_keys,
+                &mut held,
+                &mut actions_pending,
+                &mut || {
+                    rig.cycle();
+                },
+            );
+            if live
+                && quit.is_some()
+                && let Some(source) = race_source.as_deref_mut()
+            {
+                source.leave(epoch.elapsed());
+            }
+            if state != PauseState::Running || (live && leave_dialog) {
+                look_back_latch.clear();
             }
         }
         if let Some(result) = quit {
@@ -1436,8 +1460,9 @@ fn run_loop(
             slope: pose.slope,
         };
         let running = state == PauseState::Running;
-        let look_back =
-            running && !(live && leave_dialog) && look_back_latch.active(Instant::now());
+        let look_back = running
+            && !(live && leave_dialog)
+            && (look_back_latch.active(Instant::now()) || gamepad::look_back());
         rig.set_look_back(look_back);
         camera = rig.update(
             &pose,
@@ -1985,7 +2010,7 @@ fn compose_hud(
     } else {
         let width = layout.cols.saturating_sub(1);
         let status = if live_leave {
-            " Leave race? Y/N   Y leave race   N keep racing".to_string()
+            session_ui::leave_status_line()
         } else {
             session_ui::status_line(state, camera, look_back, bindings, view.keys, blocks, width)
         };

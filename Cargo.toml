@@ -4,6 +4,7 @@ members = [
     "crates/audio",
     "crates/engine",
     "crates/cli",
+    "crates/libudev",
     "crates/net",
     "crates/track-import",
     "crates/track-author",
@@ -13,6 +14,11 @@ members = [
 iroh = "=1.7.0"
 iroh-tickets = "=1.0.0"
 tokio = { version = "=1.54.2", features = ["rt", "time"] }
+
+# gilrs finds gamepads on Linux with libudev. Its binding crate links the
+# library; ours loads it, so the game starts without it.
+[patch.crates-io]
+libudev-sys = { path = "crates/libudev" }
 
 [workspace.package]
 version = "0.1.3"

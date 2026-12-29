@@ -74,6 +74,9 @@ pub struct HeldKeys {
     /// at once: see [`HeldKeys::key_up`].
     last_press: Option<Instant>,
     instant_releases: u32,
+    /// Bits held on the gamepad. It reports every release, so no window
+    /// applies.
+    gamepad: ActionState,
 }
 
 impl HeldKeys {
@@ -93,6 +96,7 @@ impl HeldKeys {
                 (ActionState::HALF_BRAKE, None),
                 (ActionState::BOOST, None),
             ],
+            gamepad: ActionState::default(),
         }
     }
 
@@ -186,11 +190,26 @@ impl HeldKeys {
         for (_, seen) in &mut self.slots {
             *seen = None;
         }
+        self.gamepad = ActionState::default();
+    }
+
+    /// Replaces the bits held on the gamepad; they add to the held keys. A
+    /// pedal pressed there ends the throttle or clutch that a key left on: the
+    /// player drives with the pad now.
+    pub fn set_gamepad(&mut self, actions: ActionState) {
+        const PEDALS: u32 = ActionState::THROTTLE
+            | ActionState::HALF_THROTTLE
+            | ActionState::BRAKE
+            | ActionState::HALF_BRAKE;
+        if actions.bits() & !self.gamepad.bits() & PEDALS != 0 {
+            self.latched = ActionState::default();
+        }
+        self.gamepad = actions;
     }
 
     pub fn apply(&self, now: Instant, actions: ActionState) -> ActionState {
         let window = hold_window(self.mode);
-        let mut result = actions;
+        let mut result = ActionState::from_bits(actions.bits() | self.gamepad.bits());
         for (bit, _) in &self.slots {
             if self.latched.contains(*bit) {
                 result = result.with(*bit, true);
@@ -502,5 +521,25 @@ mod tests {
         );
         repeat_latch.release();
         assert!(!repeat_latch.active(t0 + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn a_pedal_on_the_gamepad_ends_the_throttle_a_key_left_on() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(1);
+        let none = ActionState::default();
+        let mut held = HeldKeys::new(HoldMode::AutoRepeat);
+        held.press(ActionState::THROTTLE, t0);
+        held.set_gamepad(none.with(ActionState::STEER_LEFT, true));
+        assert!(held.apply(later, none).throttle(), "steering leaves it on");
+        held.set_gamepad(none.with(ActionState::HALF_BRAKE, true));
+        assert!(!held.apply(later, none).throttle(), "the brake ends it");
+        held.set_gamepad(none.with(ActionState::THROTTLE, true));
+        assert!(held.apply(later, none).throttle());
+        held.set_gamepad(none);
+        assert!(
+            !held.apply(later, none).throttle(),
+            "the trigger never stays on"
+        );
     }
 }
