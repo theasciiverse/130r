@@ -27,6 +27,8 @@ use net::{
 mod audio_demo;
 mod audio_out;
 mod caps;
+mod bot;
+mod cells;
 mod debug_log;
 mod doctor;
 mod drive;
@@ -665,7 +667,7 @@ fn run_game() -> ExitCode {
             .unwrap_or(WeatherPreset::Dry);
         return match session_ui::run(
             track_id,
-            Preset::Advanced,
+            if bot::enabled() { Preset::Beginner } else { Preset::Advanced },
             weather,
             Compound::Medium,
             0,

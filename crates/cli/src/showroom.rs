@@ -85,7 +85,9 @@ impl ShowroomLayout {
 
 /// True when the chosen display path for `display_override` is the 3D view.
 pub fn wants_hero(capability: &Capability, display_override: DisplayOverride) -> bool {
-    caps::chosen_display(capability, display_override) == DisplayPath::ThreeDView
+    // Choosing the display also decides whether it is drawn in block characters.
+    let three_d = caps::chosen_display(capability, display_override) == DisplayPath::ThreeDView;
+    three_d && !crate::cells::enabled()
 }
 
 /// Why a showroom frame could not be presented.

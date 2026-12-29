@@ -269,7 +269,12 @@ pub fn chosen_display(capability: &Capability, display_override: DisplayOverride
             truecolour: capability.env.truecolour,
         },
         DisplayOverride::Auto | DisplayOverride::ThreeD => {
-            if capability.has_3d_view() {
+            let pictures = capability.has_3d_view();
+            let blocks = crate::cells::choose(
+                pictures,
+                capability.env.truecolour && std::io::IsTerminal::is_terminal(&io::stdout()),
+            );
+            if pictures || blocks {
                 DisplayPath::ThreeDView
             } else {
                 DisplayPath::Textmode {

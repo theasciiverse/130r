@@ -498,6 +498,7 @@ fn run_loop(
             for _ in 0..due {
                 let actions = held.apply(Instant::now(), pending);
                 pending = ActionState::default();
+                let actions = crate::bot::drive(track, &session.snapshot(), actions);
                 session.tick(actions);
                 actions_log.push(actions);
                 if let Some(keeper) = record.as_mut() {

@@ -69,6 +69,25 @@ const LOCAL_BEHIND_M: f32 = 110.0;
 /// Local zoomed map: metres visible from centreline to each side.
 const LOCAL_HALF_WIDTH_M: f32 = 220.0;
 
+/// Block characters average many pixels anyway, so a coarser overlay will do.
+fn supersample() -> u32 {
+    if crate::cells::enabled() { 2 } else { SUPERSAMPLE }
+}
+
+/// A size in pixels, larger when the picture is shown in block characters.
+fn px(size: f32) -> f32 {
+    size * crate::cells::overlay_scale()
+}
+
+/// Twice the frame height divided by the panel side.
+fn panel_divisor() -> u32 {
+    if crate::cells::enabled() {
+        5
+    } else {
+        2 * PANEL_HEIGHT_DIVISOR
+    }
+}
+
 /// Dark translucent under-stroke behind the light track line.
 const TRACK_UNDER: [u8; 4] = [4, 7, 12, 200];
 /// Light track line blended straight over the game view.
@@ -161,7 +180,7 @@ impl PanelRect {
         if width == 0 || height == 0 {
             return None;
         }
-        let side = (height / PANEL_HEIGHT_DIVISOR)
+        let side = (height * 2 / panel_divisor())
             .max(1)
             .min(width)
             .min(height);
@@ -434,14 +453,14 @@ impl<'a> Minimap<'a> {
             let Some(rect) = PanelRect::for_frame(width, height) else {
                 return;
             };
-            let ss_side = rect.side.saturating_mul(SUPERSAMPLE);
+            let ss_side = rect.side.saturating_mul(supersample());
             let need = ss_side as usize * ss_side as usize * 4;
             if self.scratch.len() != need {
                 self.scratch.resize(need, 0);
             }
             let transform = MapTransform::for_track(self.track, rect);
             let side = rect.side as f32;
-            let stroke_px = (side / STROKE_DIVISOR).clamp(MIN_STROKE_PX, MAX_STROKE_PX);
+            let stroke_px = (side / STROKE_DIVISOR).clamp(px(MIN_STROKE_PX), px(MAX_STROKE_PX));
             let tile = build_tile(
                 self.track,
                 &transform,
@@ -456,9 +475,9 @@ impl<'a> Minimap<'a> {
                 transform,
                 tile,
                 stroke_px,
-                dot_radius: (side / DOT_RADIUS_DIVISOR).clamp(MIN_DOT_RADIUS_PX, MAX_DOT_RADIUS_PX),
+                dot_radius: (side / DOT_RADIUS_DIVISOR).clamp(px(MIN_DOT_RADIUS_PX), px(MAX_DOT_RADIUS_PX)),
                 arrow_size: (side * ARROW_SIZE_FRACTION)
-                    .clamp(MIN_ARROW_SIZE_PX, MAX_ARROW_SIZE_PX),
+                    .clamp(px(MIN_ARROW_SIZE_PX), px(MAX_ARROW_SIZE_PX)),
             });
         }
         let mode = self.mode;
@@ -512,7 +531,7 @@ fn marker_colour(role: MarkerRole) -> [u8; 4] {
 }
 
 fn scratch_geometry(panel_side: u32) -> (u32, Clip) {
-    let ss_side = panel_side.saturating_mul(SUPERSAMPLE);
+    let ss_side = panel_side.saturating_mul(supersample());
     (
         ss_side,
         Clip {
@@ -567,7 +586,7 @@ fn composite_premult_over_frame(dst: &mut [u8], src: [u8; 4]) {
 /// premultiplied alpha, returning premultiplied RGBA. Averaging premultiplied
 /// colour keeps straight-alpha edge colours from gaining dark halos.
 fn downsample_block(scratch: &[u8], ss_side: usize, x: usize, y: usize) -> [u8; 4] {
-    let ss = SUPERSAMPLE as usize;
+    let ss = supersample() as usize;
     let samples = (ss * ss) as u32;
     let mut sum_a = 0u32;
     let mut sum_r = 0u32;
@@ -597,7 +616,7 @@ fn downsample_block(scratch: &[u8], ss_side: usize, x: usize, y: usize) -> [u8; 
 
 fn downsample_into(scratch: &[u8], panel_side: u32, tile: &mut [u8]) {
     let side = panel_side as usize;
-    let ss_side = side * SUPERSAMPLE as usize;
+    let ss_side = side * supersample() as usize;
     for y in 0..side {
         for x in 0..side {
             let pixel = downsample_block(scratch, ss_side, x, y);
@@ -609,7 +628,7 @@ fn downsample_into(scratch: &[u8], panel_side: u32, tile: &mut [u8]) {
 
 fn composite_scratch_over_frame(pixels: &mut [u8], width: u32, rect: PanelRect, scratch: &[u8]) {
     let side = rect.side as usize;
-    let ss_side = side * SUPERSAMPLE as usize;
+    let ss_side = side * supersample() as usize;
     let frame_stride = width as usize;
     for local_y in 0..side {
         for local_x in 0..side {
@@ -641,9 +660,9 @@ fn build_tile(
 ) -> Vec<u8> {
     scratch.fill(0);
     let (ss_side, clip) = scratch_geometry(panel_side);
-    let ss = SUPERSAMPLE as f32;
+    let ss = supersample() as f32;
     let frames = track.samples().frames();
-    let under_thickness = (stroke_px + UNDER_STROKE_EXTRA_PX) * ss;
+    let under_thickness = (stroke_px + px(UNDER_STROKE_EXTRA_PX)) * ss;
     let light_thickness = stroke_px * ss;
     let tick_half = (panel_side as f32 * 0.045).clamp(2.5, 5.0);
     {
@@ -731,7 +750,7 @@ fn draw_full_ticks_under(
     tick_half: f32,
     thickness: f32,
 ) {
-    let ss = SUPERSAMPLE as f32;
+    let ss = supersample() as f32;
     let start = full_tick_geometry(track, transform, 0.0, ss);
     draw_tick_line(canvas, start, tick_half * 1.15 * ss, thickness, TRACK_UNDER);
     let sectors = &track.pack().sectors;
@@ -748,7 +767,7 @@ fn draw_full_ticks_colour(
     tick_half: f32,
     thickness: f32,
 ) {
-    let ss = SUPERSAMPLE as f32;
+    let ss = supersample() as f32;
     let start = full_tick_geometry(track, transform, 0.0, ss);
     draw_tick_line(
         canvas,
@@ -794,7 +813,7 @@ fn draw_local_ticks_under(
     tick_half: f32,
     thickness: f32,
 ) {
-    let ss = SUPERSAMPLE as f32;
+    let ss = supersample() as f32;
     let start = local_tick_geometry(track, local, 0.0, ss);
     draw_tick_line(canvas, start, tick_half * 1.15 * ss, thickness, TRACK_UNDER);
     let sectors = &track.pack().sectors;
@@ -811,7 +830,7 @@ fn draw_local_ticks_colour(
     tick_half: f32,
     thickness: f32,
 ) {
-    let ss = SUPERSAMPLE as f32;
+    let ss = supersample() as f32;
     let start = local_tick_geometry(track, local, 0.0, ss);
     draw_tick_line(
         canvas,
@@ -862,9 +881,9 @@ fn draw_local_overlay(
     markers: &MarkerSet,
 ) {
     let (ss_side, clip) = scratch_geometry(panel_side);
-    let ss = SUPERSAMPLE as f32;
+    let ss = supersample() as f32;
     let frames = track.samples().frames();
-    let under_thickness = (cache.stroke_px + UNDER_STROKE_EXTRA_PX) * ss;
+    let under_thickness = (cache.stroke_px + px(UNDER_STROKE_EXTRA_PX)) * ss;
     let light_thickness = cache.stroke_px * ss;
     let tick_half = (panel_side as f32 * 0.045).clamp(2.5, 5.0);
     {
@@ -902,9 +921,9 @@ fn draw_full_markers_overlay(
     markers: &MarkerSet,
 ) {
     let (ss_side, clip) = scratch_geometry(panel_side);
-    let ss = SUPERSAMPLE as f32;
+    let ss = supersample() as f32;
     let dot_radius = cache.dot_radius * ss;
-    let outline = MARKER_OUTLINE_PX * ss;
+    let outline = px(MARKER_OUTLINE_PX) * ss;
     let arrow_length = cache.arrow_size * ss;
     // Non-player markers first, then the player arrow on top.
     for player_pass in [false, true] {
@@ -949,11 +968,11 @@ fn draw_local_markers_overlay(
     local: &LocalTransform,
     markers: &MarkerSet,
 ) {
-    let ss = SUPERSAMPLE as f32;
+    let ss = supersample() as f32;
     let (anchor_x, anchor_y) = local.anchor_local();
     let (anchor_x, anchor_y) = (anchor_x * ss, anchor_y * ss);
     let dot_radius = cache.dot_radius * ss;
-    let outline = MARKER_OUTLINE_PX * ss;
+    let outline = px(MARKER_OUTLINE_PX) * ss;
     let arrow_length = cache.arrow_size * ss;
     for player_pass in [false, true] {
         for marker in markers.as_slice() {

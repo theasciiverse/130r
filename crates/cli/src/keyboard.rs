@@ -60,12 +60,14 @@ fn hold_window(mode: HoldMode) -> Duration {
 pub struct HeldKeys {
     mode: HoldMode,
     slots: [(u32, Option<Instant>); 7],
+    throttle_latched: bool,
 }
 
 impl HeldKeys {
     pub fn new(mode: HoldMode) -> Self {
         Self {
             mode,
+            throttle_latched: false,
             slots: [
                 (ActionState::THROTTLE, None),
                 (ActionState::BRAKE, None),
@@ -82,7 +84,19 @@ impl HeldKeys {
         self.mode
     }
 
+    /// Without key releases the throttle stays on until a brake key: such a
+    /// terminal repeats only the last key pressed, so steering would lift.
     pub fn press(&mut self, bit: u32, now: Instant) {
+        if self.mode == HoldMode::AutoRepeat {
+            match bit {
+                ActionState::THROTTLE => self.throttle_latched = true,
+                ActionState::BRAKE | ActionState::HALF_BRAKE | ActionState::HALF_THROTTLE => {
+                    self.throttle_latched = false;
+                    self.release(ActionState::THROTTLE);
+                }
+                _ => {}
+            }
+        }
         for (slot_bit, seen) in &mut self.slots {
             if *slot_bit == bit {
                 *seen = Some(now);
@@ -91,6 +105,9 @@ impl HeldKeys {
     }
 
     pub fn release(&mut self, bit: u32) {
+        if bit == ActionState::THROTTLE {
+            self.throttle_latched = false;
+        }
         for (slot_bit, seen) in &mut self.slots {
             if *slot_bit == bit {
                 *seen = None;
@@ -99,6 +116,7 @@ impl HeldKeys {
     }
 
     pub fn clear(&mut self) {
+        self.throttle_latched = false;
         for (_, seen) in &mut self.slots {
             *seen = None;
         }
@@ -107,6 +125,9 @@ impl HeldKeys {
     pub fn apply(&self, now: Instant, actions: ActionState) -> ActionState {
         let window = hold_window(self.mode);
         let mut result = actions;
+        if self.throttle_latched {
+            result = result.with(ActionState::THROTTLE, true);
+        }
         for (bit, seen) in &self.slots {
             if let Some(stamp) = seen
                 && now.saturating_duration_since(*stamp) < window

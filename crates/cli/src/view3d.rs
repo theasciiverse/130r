@@ -488,7 +488,7 @@ fn run_inner(
     }
     let car_mesh = CarMesh::build();
     crate::debug_log::log("3D view: scenery built; creating renderer");
-    let initial_dims = tier::dims(settings.resolution_tier);
+    let initial_dims = tier::dims(start_tier(settings));
     let Ok(mut renderer) = Renderer::new(initial_dims.0, initial_dims.1, &world, &car_mesh) else {
         crate::debug_log::log("3D view: no GPU renderer; falling back to Textmode");
         return Ok(None);
@@ -516,6 +516,15 @@ fn run_inner(
     );
     drop(keyboard);
     result
+}
+
+/// The picture size to start with; block characters need no more than the smallest.
+fn start_tier(settings: &Settings) -> ResolutionTier {
+    if crate::cells::enabled() {
+        ResolutionTier::R360
+    } else {
+        settings.resolution_tier
+    }
 }
 
 /// Polls the terminal size until it fits the 3D view layout or `timeout` ends.
@@ -706,7 +715,7 @@ fn run_loop(
     let mut top_out = String::with_capacity(layout.cols * 8);
     let mut bottom_out = String::with_capacity(layout.cols * 8);
 
-    let mut adaptive = AdaptiveResolution::new(settings.resolution_tier);
+    let mut adaptive = AdaptiveResolution::new(start_tier(settings));
     let start_tier = adaptive.tier();
     let mut dims = tier::dims(start_tier);
     let mut aspect = dims.0 as f32 / dims.1 as f32;
@@ -838,7 +847,7 @@ fn run_loop(
     }
     presented = 1;
 
-    let period = Duration::from_nanos(1_000_000_000 / TARGET_FPS);
+    let period = Duration::from_nanos(1_000_000_000 / if crate::cells::enabled() { crate::cells::target_fps() } else { TARGET_FPS });
     let loop_started = Instant::now();
     let mut next_deadline = loop_started + period;
     let mut last_tick_time = loop_started;
@@ -1047,6 +1056,7 @@ fn run_loop(
             for _ in 0..due {
                 let actions = held.apply(Instant::now(), actions_pending);
                 actions_pending = ActionState::default();
+                let actions = crate::bot::drive(track, &drive_ref.player_snapshot(), actions);
                 drive_ref.tick(actions);
                 if is_solo {
                     actions_log.push(actions);
@@ -1340,7 +1350,7 @@ fn run_loop(
         if stats_path.is_some() {
             work_samples.push(work_ms);
         }
-        if let Some(new_tier) = adaptive.record(work_ms) {
+        if let Some(new_tier) = adaptive.record(work_ms).filter(|_| !crate::cells::enabled()) {
             tier_changes += 1;
             resize_to = Some(new_tier);
         }
@@ -1834,8 +1844,10 @@ fn present_slot(
 ) -> Result<(), String> {
     renderer.readback(slot, pixels)?;
     minimap.compose(pixels, dims.0, dims.1, markers);
-    let wire = presenter
-        .encode(
+    let wire = if crate::cells::enabled() {
+        Ok(crate::cells::encode(pixels, dims, layout))
+    } else {
+        presenter.encode(
             pixels,
             FrameSize {
                 width: dims.0,
@@ -1844,6 +1856,7 @@ fn present_slot(
                 rows: layout.img_rows,
             },
         )
+    }
         .map_err(|err| format!("3D view frame encode failed: {err}"))?;
     let mut out = io::stdout().lock();
     write_frame(&mut out, layout, &wire, top, bottom)
