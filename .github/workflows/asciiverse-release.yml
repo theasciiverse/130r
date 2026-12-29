@@ -7,7 +7,7 @@
 # Rust is pinned. Linux builds are made on Ubuntu 22.04, so they need glibc
 # 2.35. The program links neither ALSA nor Vulkan: it loads them when it can.
 
-# Runs on our own tags only.
+# Runs on our own tags, or by hand for a tag that exists.
 
 name: asciiverse-release
 
