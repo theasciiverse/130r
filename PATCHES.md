@@ -47,6 +47,11 @@ made from OpenStreetMap data (© OpenStreetMap contributors, ODbL 1.0,
   that starts with a digit, so each `130R_...` can also be written `R130_...`.
 - **Session log** (`crates/cli/src/debug_log.rs`): `LOG_LEVEL=debug 130r
   2>130r.log` has the screens, the keys and a line a second on the car.
+- **Even motion** (`view3d.rs`, `race_source.rs`, `session_ui.rs`,
+  `race_ui.rs`): cars and camera are drawn between the last two ticks.
+  Upstream blends over all ticks since the last picture with a fraction of a
+  single tick, so the view jerked, most at low picture rates. The camera takes
+  its height and slope from the point where the car is drawn. For upstream too.
 - **Test driver** (`crates/cli/src/bot.rs`, new): `R130_BOT=1` drives the
   player's car, for checks and the preview.
 - **Names and texts** (`data/tracks/`, `crates/track-author/`, `main.rs`,

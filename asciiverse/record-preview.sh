@@ -16,7 +16,7 @@ cd "$home"  # nothing in the recording names a local path
 export HOME="$home" XDG_STATE_HOME="$home/state" PATH="$home/bin:$PATH" \
   USER=player LOGNAME=player TERM=xterm-256color COLORTERM=truecolor LANG=C.UTF-8 \
   R130_NO_AUDIO=1 R130_SKIP_SPLASH=1 R130_AUTOSTART=1 R130_CIRCUIT=monaco \
-  R130_BOT=1 R130_CELLS=1 R130_CELLS_FPS=12
+  R130_BOT=1 R130_CELLS=1 R130_CELLS_FPS=24
 tmux -L "$sock" -f /dev/null new-session -d -s rec -x 100 -y 30 130r \
   \; set -g status off \; set -g escape-time 0 \; set -ga terminal-overrides ",*:Tc"
 (sleep 13

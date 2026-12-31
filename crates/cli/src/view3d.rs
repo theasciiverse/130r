@@ -23,7 +23,8 @@ use engine::qualifying::{
 };
 use engine::race::{RaceConfig, RacePhase, RaceSession, RaceSnapshot};
 use engine::session::{
-    PitPhase, Session, SessionConfig, SessionSnapshot, interpolate_ghost_pose, interpolate_pose,
+    PitPhase, Pose, Session, SessionConfig, SessionSnapshot, interpolate_ghost_pose,
+    interpolate_pose,
 };
 use engine::sim::TickAccumulator;
 use engine::teams::team_name;
@@ -1277,7 +1278,11 @@ fn run_loop(
             last_tick_time = now;
             camera_dt = now.duration_since(last_camera_time).as_secs_f32().min(0.1);
             let due = accumulator.frame(elapsed_ns);
-            for _ in 0..due {
+            for left in (0..due).rev() {
+                // `alpha` is a fraction of one tick: blend over the last tick only.
+                if left == 0 {
+                    prev = drive_ref.player_snapshot();
+                }
                 let actions = held.apply(Instant::now(), actions_pending);
                 actions_pending = ActionState::default();
                 let actions = crate::bot::drive(track, &drive_ref.player_snapshot(), actions);
@@ -1316,7 +1321,6 @@ fn run_loop(
                     look_back_latch.clear();
                     break LoopEnd::QualifyingFinished(Box::new(qualifying_snap));
                 }
-                prev = current;
                 current = drive_ref.player_snapshot();
                 current_qualifying = drive_ref.qualifying_snapshot();
             }
@@ -1448,17 +1452,8 @@ fn run_loop(
             }
             scene_time += camera_dt;
         }
-        let pose = car_pose(track, &current);
         let interpolated = interpolate_pose(&prev, &current, alpha);
-        let pose = CarPose {
-            position: Vec3::new(
-                interpolated.x as f32,
-                pose.position.y,
-                interpolated.z as f32,
-            ),
-            yaw: interpolated.yaw as f32,
-            slope: pose.slope,
-        };
+        let pose = car_pose_at(track, &interpolated, current.s_m);
         let running = state == PauseState::Running;
         let look_back = running
             && !(live && leave_dialog)
@@ -1766,20 +1761,28 @@ fn visual_steer_rad(steer_angle: f64) -> f32 {
     (-(steer_angle as f32)).clamp(-0.42, 0.42)
 }
 
-/// Car pose from a snapshot: simulation x/z, track elevation (and corner
-/// banking under the car) and heading.
+/// Car pose from a snapshot: [`car_pose_at`] its own position.
 fn car_pose(track: &TrackGeometry, snapshot: &SessionSnapshot) -> CarPose {
-    let slope =
-        (elevation_at(track, snapshot.s_m + 2.5) - elevation_at(track, snapshot.s_m - 2.5)) / 5.0;
-    let point = track.project(snapshot.x, snapshot.z);
+    car_pose_at(
+        track,
+        &interpolate_pose(snapshot, snapshot, 0.0),
+        snapshot.s_m,
+    )
+}
+
+/// Car pose at a simulation x/z and heading, with the track elevation, slope
+/// and corner banking under that same point, so that the camera and the car
+/// model rise together. `near_s` is the local centreline window.
+fn car_pose_at(track: &TrackGeometry, pose: &Pose, near_s: f64) -> CarPose {
+    let point = track.project_local_near(pose.x, pose.z, near_s);
     CarPose {
         position: Vec3::new(
-            snapshot.x as f32,
-            elevation_at(track, snapshot.s_m) + bank_rise(track, point.s, point.d),
-            snapshot.z as f32,
+            pose.x as f32,
+            elevation_at(track, point.s) + bank_rise(track, point.s, point.d),
+            pose.z as f32,
         ),
-        yaw: snapshot.yaw as f32,
-        slope,
+        yaw: pose.yaw as f32,
+        slope: (elevation_at(track, point.s + 2.5) - elevation_at(track, point.s - 2.5)) / 5.0,
     }
 }
 
@@ -2172,9 +2175,39 @@ fn format_stats(
 
 #[cfg(test)]
 mod tests {
-    use super::{Layout, ease_flaps, percentile, write_frame};
+    use engine::log::TrackId;
+    use engine::session::Pose;
+
+    use super::{Layout, car_pose_at, ease_flaps, percentile, write_frame};
     use crate::kitty;
     use crate::render::car::CarVisual;
+    use crate::render::scenery::car_ground_pose;
+    use crate::session_ui::load_track;
+
+    #[test]
+    fn camera_and_car_rise_together_when_the_snapshot_is_ahead_of_the_picture() {
+        let track = load_track(TrackId::Monaco).expect("Monaco pack loads");
+        for station in 0..(track.length_m() as usize / 5) {
+            let s_m = station as f64 * 5.0;
+            let frame = track.frame(s_m);
+            let pose = Pose {
+                x: frame.x,
+                z: frame.z,
+                yaw: frame.tangent_z.atan2(frame.tangent_x),
+            };
+            let offset = |near_s: f64| {
+                let camera = car_pose_at(&track, &pose, near_s);
+                let (car_y, _, _) = car_ground_pose(&track, pose.x, pose.z, pose.yaw, near_s);
+                (camera.position.y - car_y, camera.slope)
+            };
+            let (level, slope) = offset(s_m);
+            let (ahead, ahead_slope) = offset(s_m + 4.0);
+            assert!(
+                (level - ahead).abs() < 0.01 && (slope - ahead_slope).abs() < 0.001,
+                "at {s_m} m the camera moves from {level} to {ahead} m above the car"
+            );
+        }
+    }
 
     #[test]
     fn flap_animation_moves_visibly_between_corner_and_straight_modes() {

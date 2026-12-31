@@ -124,13 +124,16 @@ impl RaceSource {
         match &mut self.backend {
             Backend::Local(local) => {
                 let due = local.accumulator.frame(elapsed_ns);
-                for _ in 0..due {
+                for left in (0..due).rev() {
+                    // `alpha` is a fraction of one tick: blend over the last tick only.
+                    if left == 0 {
+                        local.prev = local.race.snapshot();
+                    }
                     let actions = sampler();
                     local.race.tick(actions);
                 }
                 if due > 0 {
-                    let next = local.race.snapshot();
-                    local.prev = std::mem::replace(&mut local.current, next);
+                    local.current = local.race.snapshot();
                     true
                 } else {
                     false
@@ -410,6 +413,30 @@ mod tests {
         );
         let paused = source.frame(Duration::ZERO, true).expect("paused frame");
         assert_eq!(paused.alpha, 0.0, "paused frames freeze the blend factor");
+    }
+
+    #[test]
+    fn local_frames_advance_evenly_at_every_frame_rate() {
+        for fps in [12, 30, 60, 144] {
+            let mut source = RaceSource::local(RaceSession::new(monza(), race_config()));
+            let frame_ns = 1_000_000_000 / fps;
+            let expected = frame_ns as f64 / (engine::TICK_MS * 1_000_000) as f64;
+            let mut shown: Option<f64> = None;
+            for _ in 0..30 {
+                source.step(Duration::ZERO, frame_ns, &mut throttle);
+                let view = source.frame(Duration::ZERO, false).expect("local frame");
+                let (prev, current) = (view.prev.tick as f64, view.current.tick as f64);
+                let tick = prev + (current - prev) * view.alpha;
+                if let Some(last) = shown {
+                    let step = tick - last;
+                    assert!(
+                        (step - expected).abs() < 1e-6,
+                        "{fps} fps: a picture advanced {step} ticks, expected {expected}"
+                    );
+                }
+                shown = Some(tick);
+            }
+        }
     }
 
     #[test]

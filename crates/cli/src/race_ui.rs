@@ -1166,7 +1166,11 @@ fn run_qualifying_textmode(
                 .min(u128::from(max_gap_ns)) as u64;
             last_frame = now;
             let due = accumulator.frame(elapsed_ns);
-            for _ in 0..due {
+            for left in (0..due).rev() {
+                // `alpha` is a fraction of one tick: blend over the last tick only.
+                if left == 0 {
+                    prev = qualifying.snapshot();
+                }
                 let actions = held.apply(Instant::now(), pending);
                 pending = ActionState::default();
                 let actions = crate::bot::drive(track, &qualifying.snapshot().player, actions);
@@ -1174,7 +1178,6 @@ fn run_qualifying_textmode(
             }
             if due > 0 {
                 hook.step(&mut qualifying);
-                prev = current;
                 current = qualifying.snapshot();
             }
             audio.publish(current.player);

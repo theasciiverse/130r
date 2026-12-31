@@ -576,7 +576,11 @@ fn run_loop(
                 .min(u128::from(max_gap_ns)) as u64;
             last_frame = now;
             let due = accumulator.frame(elapsed_ns);
-            for _ in 0..due {
+            for left in (0..due).rev() {
+                // `alpha` is a fraction of one tick: blend over the last tick only.
+                if left == 0 {
+                    prev = session.snapshot();
+                }
                 let actions = held.apply(Instant::now(), pending);
                 pending = ActionState::default();
                 let actions = crate::bot::drive(track, &session.snapshot(), actions);
@@ -593,7 +597,6 @@ fn run_loop(
                 }
             }
             if due > 0 {
-                prev = current;
                 current = session.snapshot();
             }
             audio.publish(current);
